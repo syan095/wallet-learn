@@ -1,0 +1,19 @@
+[package]
+name = "wallet-learn"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[[bin]]
+name = "wallet"
+path = "src/main.rs"
+
+[dependencies]
+alloy-primitives = "1"
+alloy-signer = "1"
+alloy-signer-local = "1"
+alloy-sol-types = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = "0.9"

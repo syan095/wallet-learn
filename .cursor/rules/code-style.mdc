@@ -1,0 +1,41 @@
+---
+description: 代码以简洁为主；少写无谓测试和 wrapper；use 放顶部并塌缩导入
+alwaysApply: true
+---
+
+# 代码约束
+
+设计以简洁为主。能直接写清楚的逻辑就直接写，不要为了分层再包一层。
+
+## 函数
+
+不要写一行函数，也不要写只转发调用的 wrapper。trait 实现、必须满足的签名，或其他明确理由除外。
+
+```rust
+// 不要：一行转发
+fn addr(signer: &LocalSigner) -> Address {
+    signer.address()
+}
+
+// 调用处直接写 signer.address()
+```
+
+## 测试
+
+不为写单元测试而写单元测试。简单逻辑和库内部实现不需要单元测试。
+
+需要测的行为放到独立的 `tests/` 目录。不要在源文件里加 `#[cfg(test)]` 模块。
+
+## use
+
+- 所有 `use` 放在文件顶部，或该 `mod` 的顶部。不要写在函数或语句中间。
+- 类型名清楚、没有重名时，`use` 导入后直接写类型名，不要写 `a::b::Type`。
+- 同一路径的导入塌缩成一条：`use a::{B, C};`。
+
+```rust
+use std::path::{Path, PathBuf};
+
+use crate::store::{Ledger, Row};
+
+fn open(path: &Path) -> Ledger { /* ... */ }
+```

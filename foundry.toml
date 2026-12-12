@@ -1,0 +1,8 @@
+[profile.default]
+src = "contracts/src"
+test = "contracts/test"
+script = "contracts/script"
+out = "contracts/out"
+libs = ["lib"]
+solc_version = "0.8.28"
+fs_permissions = [{ access = "read-write", path = "./config" }]

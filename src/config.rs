@@ -51,8 +51,8 @@ impl Config {
                 });
             }
         };
-        let value: Value =
-            toml::from_str(&text).map_err(|err: toml::de::Error| ConfigError::Parse(err.to_string()))?;
+        let value: Value = toml::from_str(&text)
+            .map_err(|err: toml::de::Error| ConfigError::Parse(err.to_string()))?;
         if contains_secret(&value) {
             return Err(ConfigError::SecretField);
         }
@@ -70,13 +70,15 @@ impl Config {
 
 fn contains_secret(value: &Value) -> bool {
     match value {
-        Value::Table(table) => table.iter().any(|(key, child)| {
-            is_secret_key(key) || contains_secret(child)
-        }),
+        Value::Table(table) => table
+            .iter()
+            .any(|(key, child)| is_secret_key(key) || contains_secret(child)),
         Value::Array(items) => items.iter().any(contains_secret),
-        Value::String(_) | Value::Integer(_) | Value::Float(_) | Value::Boolean(_) | Value::Datetime(_) => {
-            false
-        }
+        Value::String(_)
+        | Value::Integer(_)
+        | Value::Float(_)
+        | Value::Boolean(_)
+        | Value::Datetime(_) => false,
     }
 }
 
@@ -124,9 +126,6 @@ private_key = "0x111111111111111111111111111111111111111111111111111111111111111
 "#,
         )
         .unwrap();
-        assert!(matches!(
-            Config::load(&path),
-            Err(ConfigError::SecretField)
-        ));
+        assert!(matches!(Config::load(&path), Err(ConfigError::SecretField)));
     }
 }

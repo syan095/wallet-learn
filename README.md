@@ -18,9 +18,12 @@
 cargo run -- status --config config/devnet.toml
 cargo run -- balance set --config config/devnet.toml 0x21A673d0232eEf4Aa6A73435985df09651504229 eth 1000
 cargo run -- balance get --config config/devnet.toml 0x21A673d0232eEf4Aa6A73435985df09651504229 eth
+cargo run -- ui --config config/devnet.toml
 ```
 
 余额命令的第一个参数必须是以太坊地址。`alice` 这种名字会被拒绝。这里的地址是账本编号，还不会去链上查余额。
+
+`ui` 打印 `http://127.0.0.1:4173/` 后一直跑着。它只读 `data/wallet.db`，不写账本，也不订阅新块。左边显示 relayer 已经写入的已注册用户 ETH / TEST 余额、扫块尖端和最近 20 个交易哈希。还没有注册用户或还没有尖端时，对应位置是空的。右边直接显示 Anvil 的链头和最近打包的交易。关掉这个进程只停掉页面。
 
 `8545` 端口已经有进程时，脚本会直接退出。
 

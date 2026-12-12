@@ -1,4 +1,4 @@
-use alloy_primitives::{keccak256, B256, I256, U256};
+use alloy_primitives::{B256, I256, U256, keccak256};
 use alloy_sol_types::SolValue;
 
 /// Identity of one credit. Native ETH uses `log_index = -1`.
@@ -29,10 +29,7 @@ mod tests {
     #[test]
     fn same_inputs_match() {
         let (block, tx) = sample();
-        assert_eq!(
-            deposit_id(1, block, tx, 0),
-            deposit_id(1, block, tx, 0)
-        );
+        assert_eq!(deposit_id(1, block, tx, 0), deposit_id(1, block, tx, 0));
     }
 
     #[test]
@@ -46,10 +43,7 @@ mod tests {
         let (_, tx) = sample();
         let block_a = B256::from([0x01; 32]);
         let block_b = B256::from([0x02; 32]);
-        assert_ne!(
-            deposit_id(1, block_a, tx, 0),
-            deposit_id(1, block_b, tx, 0)
-        );
+        assert_ne!(deposit_id(1, block_a, tx, 0), deposit_id(1, block_b, tx, 0));
     }
 
     #[test]

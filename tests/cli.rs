@@ -43,8 +43,15 @@ fn wallet() -> Command {
 fn status_matches_owner_and_rejects_a_different_one() {
     let db = std::env::temp_dir().join(format!("wallet-cli-{}.db", std::process::id()));
     let ok = write_config("0x36e6c79e20091AFB64E337F0738704f7Fe36327f", &db);
-    let good = wallet().args(["status", "--config", ok.to_str().unwrap()]).output().unwrap();
-    assert!(good.status.success(), "{}", String::from_utf8_lossy(&good.stderr));
+    let good = wallet()
+        .args(["status", "--config", ok.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        good.status.success(),
+        "{}",
+        String::from_utf8_lossy(&good.stderr)
+    );
     let text = String::from_utf8(good.stdout).unwrap();
     assert!(text.contains("signer: 0x36e6c79e20091AFB64E337F0738704f7Fe36327f"));
     assert!(text.contains("vault_owner: 0x36e6c79e20091AFB64E337F0738704f7Fe36327f"));
@@ -80,7 +87,11 @@ fn balance_survives_a_new_process() {
         ])
         .output()
         .unwrap();
-    assert!(set.status.success(), "{}", String::from_utf8_lossy(&set.stderr));
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
 
     let get = wallet()
         .args([
@@ -93,7 +104,11 @@ fn balance_survives_a_new_process() {
         ])
         .output()
         .unwrap();
-    assert!(get.status.success(), "{}", String::from_utf8_lossy(&get.stderr));
+    assert!(
+        get.status.success(),
+        "{}",
+        String::from_utf8_lossy(&get.stderr)
+    );
     assert_eq!(String::from_utf8(get.stdout).unwrap().trim(), "1000");
     let _ = fs::remove_file(db);
     let _ = fs::remove_file(config);
@@ -104,7 +119,14 @@ fn balance_rejects_a_name() {
     let db = std::env::temp_dir().join(format!("wallet-cli-name-{}.db", std::process::id()));
     let config = write_config("0x36e6c79e20091AFB64E337F0738704f7Fe36327f", &db);
     let get = wallet()
-        .args(["balance", "get", "--config", config.to_str().unwrap(), "alice", "eth"])
+        .args([
+            "balance",
+            "get",
+            "--config",
+            config.to_str().unwrap(),
+            "alice",
+            "eth",
+        ])
         .output()
         .unwrap();
     assert!(!get.status.success());

@@ -1,10 +1,13 @@
 use std::env;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::thread;
 
 use alloy_primitives::Address;
 
 use wallet_learn::config::Config;
 use wallet_learn::signer::{DevSigner, Signer};
+use wallet_learn::status;
 use wallet_learn::store::Store;
 
 fn main() -> ExitCode {
@@ -21,6 +24,10 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let mut args = args.into_iter();
     let command = args.next().ok_or_else(usage)?;
     match command.as_str() {
+        "ui" => {
+            let config_path = take_config(&mut args)?;
+            serve_ui(&config_path)
+        }
         "status" => {
             let config_path = take_config(&mut args)?;
             status(&config_path)
@@ -47,6 +54,22 @@ fn take_config(args: &mut impl Iterator<Item = String>) -> Result<String, String
     match (args.next().as_deref(), args.next()) {
         (Some("--config"), Some(path)) => Ok(path),
         _ => Err(usage()),
+    }
+}
+
+fn serve_ui(config_path: &str) -> Result<(), String> {
+    let config = Config::load(config_path).map_err(|err| err.to_string())?;
+    let store =
+        Arc::new(Store::open_readonly(&config.database_path).map_err(|err| err.to_string())?);
+    let bound = status::spawn(
+        "127.0.0.1:4173",
+        store,
+        config.rpc_url.clone(),
+        config.token_address.to_string(),
+    )?;
+    println!("http://{bound}/");
+    loop {
+        thread::park();
     }
 }
 
@@ -90,5 +113,5 @@ fn require_address(raw: &str) -> Result<String, String> {
 }
 
 fn usage() -> String {
-    "usage:\n  wallet status --config <file>\n  wallet balance get --config <file> <address> <asset>\n  wallet balance set --config <file> <address> <asset> <amount>".into()
+    "usage:\n  wallet status --config <file>\n  wallet ui --config <file>\n  wallet balance get --config <file> <address> <asset>\n  wallet balance set --config <file> <address> <asset> <amount>".into()
 }

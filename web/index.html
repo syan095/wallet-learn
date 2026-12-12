@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>wallet</title>
+  <style>
+    body { font-family: ui-sans-serif, system-ui, sans-serif; margin: 24px; color: #1c1917; background: #fafaf9; }
+    main { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 24px; }
+    section { background: white; border: 1px solid #e7e5e4; border-radius: 12px; padding: 16px 20px; min-width: 0; }
+    p, td, th { overflow-wrap: anywhere; }
+    h1 { font-size: 18px; margin: 0 0 12px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #f5f5f4; font-variant-numeric: tabular-nums; }
+    ol { padding-left: 18px; word-break: break-all; font-family: ui-monospace, monospace; font-size: 12px; }
+    .muted { color: #78716c; }
+    .error { color: #b91c1c; }
+  </style>
+</head>
+<body>
+<main>
+  <section id="users">
+    <h1>User Balances</h1>
+    <p id="relayer-idle" class="muted">尚未扫块</p>
+    <p id="relayer-head"></p>
+    <ol id="relayer-txs"></ol>
+    <table>
+      <thead><tr><th>Deposit address</th><th>ETH</th><th>TEST</th></tr></thead>
+      <tbody id="user-rows"></tbody>
+    </table>
+  </section>
+  <section id="anvil">
+    <h1>Anvil Chain</h1>
+    <p id="anvil-error" class="error"></p>
+    <p id="anvil-head"></p>
+    <ol id="anvil-txs"></ol>
+  </section>
+</main>
+<script>
+async function pull() {
+  const response = await fetch("/api/status");
+  const data = await response.json();
+  const idle = document.getElementById("relayer-idle");
+  const head = document.getElementById("relayer-head");
+  const relayerTxs = document.getElementById("relayer-txs");
+  if (!data.relayer.scanning) {
+    idle.textContent = "尚未扫块";
+    idle.hidden = false;
+    head.textContent = "";
+    relayerTxs.replaceChildren();
+  } else {
+    idle.hidden = true;
+    head.textContent = "block " + data.relayer.block_number + "  " + data.relayer.block_hash;
+    fill(relayerTxs, data.relayer.transactions);
+  }
+  const rows = document.getElementById("user-rows");
+  rows.replaceChildren();
+  for (const user of data.users) {
+    const tr = document.createElement("tr");
+    for (const text of [user.deposit_address, user.eth, user.test]) {
+      const td = document.createElement("td");
+      td.textContent = text;
+      tr.append(td);
+    }
+    rows.append(tr);
+  }
+  const anvilError = document.getElementById("anvil-error");
+  const anvilHead = document.getElementById("anvil-head");
+  const anvilTxs = document.getElementById("anvil-txs");
+  if (!data.anvil.ok) {
+    anvilError.textContent = data.anvil.error || "anvil unavailable";
+    anvilHead.textContent = "";
+    anvilTxs.replaceChildren();
+  } else {
+    anvilError.textContent = "";
+    anvilHead.textContent = "block " + data.anvil.block_number + "  " + data.anvil.block_hash;
+    fill(anvilTxs, data.anvil.transactions);
+  }
+}
+function fill(list, hashes) {
+  list.replaceChildren();
+  for (const hash of hashes) {
+    const item = document.createElement("li");
+    item.textContent = hash;
+    list.append(item);
+  }
+}
+pull();
+setInterval(pull, 1000);
+</script>
+</body>
+</html>

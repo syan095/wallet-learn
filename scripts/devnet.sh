@@ -36,6 +36,38 @@ if curl -sf -X POST -H 'content-type: application/json' \
 fi
 
 mkdir -p "${ROOT}/data"
+
+# A detached Anvil is not a child of this shell, so a later --stop can still find it
+# after this script exits. The foreground path stays a normal background job.
+launch_anvil() {
+  if [[ "${DETACH:-}" == "1" ]]; then
+    : >"${ROOT}/data/anvil.log"
+    ANVIL_PID="$(
+      /usr/bin/python3 -c '
+import os, sys
+log = sys.argv[1]
+cmd = sys.argv[2:]
+pid = os.fork()
+if pid > 0:
+    print(pid)
+    raise SystemExit(0)
+os.setsid()
+fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+os.dup2(fd, 1)
+os.dup2(fd, 2)
+os.close(fd)
+devnull = os.open(os.devnull, os.O_RDONLY)
+os.dup2(devnull, 0)
+os.close(devnull)
+os.execvp(cmd[0], cmd)
+' "${ROOT}/data/anvil.log" anvil "$@"
+    )"
+  else
+    anvil "$@" >"${ROOT}/data/anvil.log" 2>&1 &
+    ANVIL_PID=$!
+  fi
+}
+
 anvil_args=(--host 127.0.0.1 --port 8545 --block-time 2 --auto-impersonate)
 from_genesis=0
 if [[ -f "${STATE}" ]]; then
@@ -44,11 +76,10 @@ else
   anvil_args+=(--init "${ROOT}/genesis.json")
   from_genesis=1
 fi
-anvil "${anvil_args[@]}" >"${ROOT}/data/anvil.log" 2>&1 &
-ANVIL_PID=$!
+launch_anvil "${anvil_args[@]}"
 
 cleanup() {
-  if [[ "${STOP_ANVIL:-}" == "1" ]]; then
+  if [[ "${STOP_ANVIL:-}" == "1" || "${DETACH:-}" == "1" ]]; then
     kill "${ANVIL_PID}" 2>/dev/null || true
   fi
 }
@@ -130,10 +161,16 @@ fi
 if [[ "${from_genesis}" -eq 1 ]]; then
   dump_anvil_state
   kill -INT "${ANVIL_PID}" 2>/dev/null || true
-  wait "${ANVIL_PID}" || true
-  anvil --host 127.0.0.1 --port 8545 --block-time 2 --auto-impersonate \
-    --state "${STATE}" --state-interval 30 >"${ROOT}/data/anvil.log" 2>&1 &
-  ANVIL_PID=$!
+  if [[ "${DETACH:-}" == "1" ]]; then
+    for _ in $(seq 1 50); do
+      kill -0 "${ANVIL_PID}" 2>/dev/null || break
+      sleep 0.1
+    done
+  else
+    wait "${ANVIL_PID}" || true
+  fi
+  launch_anvil --host 127.0.0.1 --port 8545 --block-time 2 --auto-impersonate \
+    --state "${STATE}" --state-interval 30
   for _ in $(seq 1 50); do
     if cast block-number --rpc-url "${RPC}" >/dev/null 2>&1; then
       break
@@ -150,4 +187,8 @@ if [[ "${STOP_ANVIL:-}" == "1" ]]; then
 fi
 echo "anvil pid ${ANVIL_PID}"
 trap - EXIT
+if [[ "${DETACH:-}" == "1" ]]; then
+  disown -h %1 2>/dev/null || true
+  exit 0
+fi
 wait "${ANVIL_PID}"

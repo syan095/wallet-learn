@@ -1,12 +1,16 @@
-use std::fs;
-use std::process::Command;
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{self, Command},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-fn write_config(owner: &str, db: &std::path::Path) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!(
+fn write_config(owner: &str, db: &Path) -> PathBuf {
+    let path = env::temp_dir().join(format!(
         "wallet-cli-{}-{}.toml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
@@ -41,7 +45,7 @@ fn wallet() -> Command {
 
 #[test]
 fn status_matches_owner_and_rejects_a_different_one() {
-    let db = std::env::temp_dir().join(format!("wallet-cli-{}.db", std::process::id()));
+    let db = env::temp_dir().join(format!("wallet-cli-{}.db", process::id()));
     let ok = write_config("0x36e6c79e20091AFB64E337F0738704f7Fe36327f", &db);
     let good = wallet()
         .args(["status", "--config", ok.to_str().unwrap()])
@@ -66,11 +70,11 @@ fn status_matches_owner_and_rejects_a_different_one() {
 
 #[test]
 fn balance_survives_a_new_process() {
-    let db = std::env::temp_dir().join(format!(
+    let db = env::temp_dir().join(format!(
         "wallet-cli-balance-{}-{}.db",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
@@ -116,7 +120,7 @@ fn balance_survives_a_new_process() {
 
 #[test]
 fn balance_rejects_a_name() {
-    let db = std::env::temp_dir().join(format!("wallet-cli-name-{}.db", std::process::id()));
+    let db = env::temp_dir().join(format!("wallet-cli-name-{}.db", process::id()));
     let config = write_config("0x36e6c79e20091AFB64E337F0738704f7Fe36327f", &db);
     let get = wallet()
         .args([

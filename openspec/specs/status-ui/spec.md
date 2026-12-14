@@ -40,17 +40,17 @@
 
 ### Requirement: Registered users only, at most twenty
 
-User Balances SHALL 只列出 `users` 表中的用户，按 `derivation_index` 升序，最多 20 个。每一行 SHALL 显示该用户的充值地址，以及账本资产 `eth` 和配置中的代币地址所对应的余额。余额 SHALL 按 18 位小数从最小单位换算，不用科学计数法；没有余额行时显示 0。整数余额不带小数点，有小数时去掉末尾的 0。
+User Balances SHALL 只列出 `users` 表中的用户，按 `derivation_index` 升序，最多 20 个。每一行 SHALL 显示该用户的充值地址，以及账本资产 `eth` 和配置中的代币地址所对应的余额。快照中的余额 SHALL 是最小单位的整数字符串。没有余额行时为 `0`。页面 SHALL 再按该资产的小数位显示。ETH 的小数位 SHALL 为 18。测试代币的小数位 SHALL 为该代币合约声明的 `decimals`。读不到该小数位时，测试代币的非零余额 SHALL NOT 按 18 位换算显示。
 
 #### Scenario: Balances render in registration order
 
 - **WHEN** `users` 中有 `derivation_index` 为 1 和 0 的两个用户，且只有 index 0 的 `eth` 余额为 1500000000000000000，两人都没有代币余额行
-- **THEN** 快照先列出 index 0 再列出 index 1，前者 ETH 为 `1.5`、TEST 为 `0`，后者 ETH 和 TEST 都为 `0`
+- **THEN** 快照先列出 index 0 再列出 index 1，前者 ETH 为 `1500000000000000000`、TEST 为 `0`，后者 ETH 为 `0`、TEST 为 `0`
 
 #### Scenario: One wei keeps eighteen decimal places
 
 - **WHEN** 某个已注册用户的 `eth` 余额为 1
-- **THEN** 该用户的 ETH 显示为 `0.000000000000000001`
+- **THEN** 快照中该用户的 ETH 为 `1`，页面显示为 `0.000000000000000001`
 
 #### Scenario: The twenty-first user is omitted
 
@@ -61,6 +61,11 @@ User Balances SHALL 只列出 `users` 表中的用户，按 `derivation_index` �
 
 - **WHEN** `balances` 里有一个不在 `users` 表中的地址的 `eth` 余额，且 `users` 为空
 - **THEN** 用户列表为空
+
+#### Scenario: Missing token decimals is not shown on the ether scale
+
+- **WHEN** 无法读到测试代币的 `decimals`，某个已注册用户的该代币余额为 1000000000000000000
+- **THEN** 页面不把该 TEST 余额显示为 `1`
 
 ### Requirement: Left panel reads the ledger
 

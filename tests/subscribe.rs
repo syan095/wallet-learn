@@ -1,22 +1,26 @@
-use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::path::PathBuf;
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    env,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    process, thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-use serde_json::{Value, json};
+use alloy_primitives::Address;
+use serde_json::{Value, from_slice, json};
 use tungstenite::{Message, accept};
 
-use wallet_learn::follow::subscribe_once;
-use wallet_learn::rpc::format_hash;
-use wallet_learn::store::Store;
+use wallet_learn::{
+    chain::Chain, follow::subscribe_once, ledger::BlockCommit, rpc::format_hash, store::Store,
+};
 
 fn temp_db() -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("wallet-sub-{}-{nanos}.db", std::process::id()))
+    env::temp_dir().join(format!("wallet-sub-{}-{nanos}.db", process::id()))
 }
 
 fn hash(byte: u8) -> [u8; 32] {
@@ -25,7 +29,7 @@ fn hash(byte: u8) -> [u8; 32] {
     hash
 }
 
-fn read_body(stream: &mut std::net::TcpStream) -> Vec<u8> {
+fn read_body(stream: &mut TcpStream) -> Vec<u8> {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
@@ -71,12 +75,16 @@ fn new_head_appends_transactions_newest_last_in_the_block() {
             if body.is_empty() {
                 continue;
             }
-            let request: Value = serde_json::from_slice(&body).unwrap();
+            let request: Value = from_slice(&body).unwrap();
+            let method = request["method"].as_str().unwrap_or("");
             let tag = request["params"][0].as_str().unwrap_or("");
-            let result = if tag == "0x8" {
+            let result = if method == "eth_getBlockReceipts" {
+                json!([])
+            } else if tag == "0x8" {
                 json!({
                     "number": "0x8",
                     "hash": format_hash(&hash(8)),
+                    "parentHash": format_hash(&hash(7)),
                     "transactions": [
                         {"hash": format_hash(&t8a)},
                         {"hash": format_hash(&t8b)},
@@ -116,14 +124,23 @@ fn new_head_appends_transactions_newest_last_in_the_block() {
 
     let path = temp_db();
     let store = Store::open(&path).unwrap();
-    store.apply_block(7, &hash(7), &[]).unwrap();
+    store
+        .commit_block(&BlockCommit {
+            number: 7,
+            hash: hash(7),
+            parent_hash: [0; 32],
+            tx_hashes: vec![],
+            credits: vec![],
+        })
+        .unwrap();
+    let mut chain = Chain::new(store, 31337, Address::ZERO);
     subscribe_once(
-        &store,
+        &mut chain,
         &format!("http://127.0.0.1:{rpc_port}"),
         &format!("ws://127.0.0.1:{ws_port}"),
     )
     .unwrap();
 
-    assert_eq!(store.tip().unwrap().unwrap().number, 8);
-    assert_eq!(store.scanned_txs().unwrap(), vec![t8b, t8a]);
+    assert_eq!(chain.ledger.tip().unwrap().unwrap().number, 8);
+    assert_eq!(chain.ledger.scanned_txs().unwrap(), vec![t8b, t8a]);
 }

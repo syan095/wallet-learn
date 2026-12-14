@@ -1,21 +1,25 @@
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::Duration;
+use std::{
+    env, fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
+    path::{Path, PathBuf},
+    process::{self, Command, Stdio},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-use wallet_learn::store::Store;
+use wallet_learn::{ledger::BlockCommit, store::Store};
 
-fn write_config(db: &std::path::Path) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!(
+fn write_config(db: &Path) -> PathBuf {
+    let path = env::temp_dir().join(format!(
         "wallet-ui-cmd-{}-{}.toml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    std::fs::write(
+    fs::write(
         &path,
         format!(
             r#"
@@ -42,18 +46,32 @@ database_path = "{}"
 
 #[test]
 fn ui_command_prints_the_loopback_url_and_serves_the_page() {
-    let db = std::env::temp_dir().join(format!("wallet-ui-cmd-{}.db", std::process::id()));
+    let db = env::temp_dir().join(format!("wallet-ui-cmd-{}.db", process::id()));
     let config = write_config(&db);
     let mut block_hash = [0u8; 32];
     block_hash[31] = 3;
     let store = Store::open(&db).unwrap();
-    store.apply_block(3, &block_hash, &[]).unwrap();
+    store
+        .commit_block(&BlockCommit {
+            number: 3,
+            hash: block_hash,
+            parent_hash: [0; 32],
+            tx_hashes: vec![],
+            credits: vec![],
+        })
+        .unwrap();
     let scanned = store.scanned_txs().unwrap();
     drop(store);
     assert!(
         Store::open_readonly(&db)
             .unwrap()
-            .apply_block(4, &block_hash, &[])
+            .commit_block(&BlockCommit {
+                number: 4,
+                hash: block_hash,
+                parent_hash: [0; 32],
+                tx_hashes: vec![],
+                credits: vec![],
+            })
             .is_err()
     );
     let mut child = Command::new(env!("CARGO_BIN_EXE_wallet"))
@@ -70,7 +88,7 @@ fn ui_command_prints_the_loopback_url_and_serves_the_page() {
 
     let mut stream = TcpStream::connect("127.0.0.1:4173").unwrap();
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     write!(
         stream,
@@ -90,6 +108,6 @@ fn ui_command_prints_the_loopback_url_and_serves_the_page() {
 
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_file(config);
-    let _ = std::fs::remove_file(db);
+    let _ = fs::remove_file(config);
+    let _ = fs::remove_file(db);
 }

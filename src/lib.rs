@@ -1,7 +1,11 @@
+pub mod chain;
 pub mod config;
+pub mod deposit;
 pub mod deposit_id;
 pub mod follow;
+pub mod ledger;
 pub mod rpc;
 pub mod signer;
 pub mod status;
 pub mod store;
+pub mod wallet_api;

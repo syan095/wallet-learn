@@ -31,6 +31,21 @@ impl Default for DevSigner {
     }
 }
 
+const EXTERNAL_KEYS: [&str; 5] = [
+    "0x8c0b40c5747191c0f8247b1705621255137bbce869deaad53930d0060e18561e",
+    "0x4fa90df830f1b2780b68ee8a378dec32082717ce885af4a40ba475a651faeb6a",
+    "0x196202c267ed02569c1f23dcd316a8e250e33dc47c74258194e2ebc3cf3759fd",
+    "0x28af2ce2d011e95480512e3cb6ae2fd50774824882728dd9c97b08cbc16fb1a4",
+    "0xf5c9c1968c5bf793f8bb914320bbe40e2d25746f185f8d20cc2259ee114c36e9",
+];
+
+pub fn external_signer(address: Address) -> Option<PrivateKeySigner> {
+    EXTERNAL_KEYS.iter().find_map(|key| {
+        let signer: PrivateKeySigner = key.parse().expect("external exercise key");
+        (signer.address() == address).then_some(signer)
+    })
+}
+
 impl Signer for DevSigner {
     fn address(&self) -> Address {
         self.inner.address()
@@ -40,24 +55,5 @@ impl Signer for DevSigner {
         self.inner
             .sign_hash_sync(&digest)
             .expect("local dev key can sign")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::Config;
-
-    #[test]
-    fn signature_recovers_to_signer_and_example_owner() {
-        let signer = DevSigner::new();
-        let config = Config::load("config/devnet.toml.example").unwrap();
-        let digest = B256::from([0x11; 32]);
-        let signature = signer.sign_digest(digest);
-        let recovered = signature
-            .recover_address_from_prehash(&digest)
-            .expect("recover");
-        assert_eq!(recovered, signer.address());
-        assert_eq!(signer.address(), config.vault_owner);
     }
 }

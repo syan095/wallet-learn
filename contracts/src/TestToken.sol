@@ -10,6 +10,8 @@ contract TestToken {
     mapping(address => uint256) public balanceOf;
     address public immutable minter;
 
+    event Transfer(address indexed from, address indexed to, uint256 value);
+
     error NotMinter();
     error InsufficientBalance();
     error LengthMismatch();
@@ -21,18 +23,21 @@ contract TestToken {
         minter = msg.sender;
         for (uint256 i = 0; i < recipients.length; i++) {
             balanceOf[recipients[i]] += amounts[i];
+            emit Transfer(address(0), recipients[i], amounts[i]);
         }
     }
 
     function mint(address to, uint256 amount) external {
         if (msg.sender != minter) revert NotMinter();
         balanceOf[to] += amount;
+        emit Transfer(address(0), to, amount);
     }
 
     function transfer(address to, uint256 amount) external returns (bool) {
         if (balanceOf[msg.sender] < amount) revert InsufficientBalance();
         balanceOf[msg.sender] -= amount;
         balanceOf[to] += amount;
+        emit Transfer(msg.sender, to, amount);
         return true;
     }
 }

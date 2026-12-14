@@ -1,14 +1,34 @@
-use std::env;
-use std::process::ExitCode;
-use std::sync::Arc;
-use std::thread;
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::Path,
+    process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
 use alloy_primitives::Address;
+use serde_json::json;
+use tracing::{error, info};
+use tracing_subscriber::{EnvFilter, fmt::MakeWriter};
 
-use wallet_learn::config::Config;
-use wallet_learn::signer::{DevSigner, Signer};
-use wallet_learn::status;
-use wallet_learn::store::Store;
+use wallet_learn::{
+    chain::Chain,
+    config::Config,
+    follow::{catch_up_rpc, subscribe_once},
+    rpc::{self, parse_quantity},
+    signer::{DevSigner, Signer},
+    status::{self, Page},
+    store::Store,
+    wallet_api,
+};
+
+static STOP: AtomicBool = AtomicBool::new(false);
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -27,6 +47,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
         "ui" => {
             let config_path = take_config(&mut args)?;
             serve_ui(&config_path)
+        }
+        "register" => {
+            let config_path = take_config(&mut args)?;
+            register(&config_path)
+        }
+        "watch" => {
+            let config_path = take_config(&mut args)?;
+            watch(&config_path)
         }
         "status" => {
             let config_path = take_config(&mut args)?;
@@ -63,13 +91,110 @@ fn serve_ui(config_path: &str) -> Result<(), String> {
         Arc::new(Store::open_readonly(&config.database_path).map_err(|err| err.to_string())?);
     let bound = status::spawn(
         "127.0.0.1:4173",
-        store,
-        config.rpc_url.clone(),
-        config.token_address.to_string(),
+        Page {
+            store,
+            rpc_url: config.rpc_url.clone(),
+            token_asset: config.token_address.to_string(),
+            accounts: config.external_accounts.clone(),
+            wallet_url: wallet_api::WALLET_URL.to_string(),
+        },
     )?;
     println!("http://{bound}/");
     loop {
         thread::park();
+    }
+}
+
+fn register(config_path: &str) -> Result<(), String> {
+    let config = Config::load(config_path).map_err(|err| err.to_string())?;
+    let store = Store::open(&config.database_path).map_err(|err| err.to_string())?;
+    let user = store.register().map_err(|err| err.to_string())?;
+    println!("{} {}", user.id, user.deposit_address);
+    Ok(())
+}
+
+fn watch(config_path: &str) -> Result<(), String> {
+    let config = Config::load(config_path).map_err(|err| err.to_string())?;
+    let log_path = Path::new("data/relayer.log");
+    if let Some(parent) = log_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .map_err(|err| err.to_string())?;
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_env_filter(EnvFilter::new("warn,wallet=info,wallet_learn=info"))
+        .with_writer(LogFile(file))
+        .init();
+    ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst)).map_err(|err| err.to_string())?;
+    info!("started");
+    let store = Arc::new(Store::open(&config.database_path).map_err(|err| err.to_string())?);
+    if let Err(err) = wallet_api::spawn(
+        "127.0.0.1:4174",
+        Arc::clone(&store),
+        config.rpc_url.clone(),
+        config.token_address,
+    ) {
+        error!("{err}");
+    }
+    let mut chain = Chain::new(Arc::clone(&store), 0, config.token_address);
+    loop {
+        if STOP.load(Ordering::SeqCst) {
+            info!("stopped");
+            break;
+        }
+        match read_chain_id(&config.rpc_url) {
+            Ok(chain_id) => chain.chain_id = chain_id,
+            Err(err) => {
+                error!("{err}");
+                thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+        }
+        if let Err(err) = catch_up_rpc(&mut chain, &config.rpc_url) {
+            error!("{err}");
+            thread::sleep(Duration::from_millis(300));
+            continue;
+        }
+        let ws = rpc::ws_url(&config.rpc_url)?;
+        if let Err(err) = subscribe_once(&mut chain, &config.rpc_url, &ws) {
+            error!("{err}");
+            thread::sleep(Duration::from_millis(300));
+        }
+    }
+    Ok(())
+}
+
+fn read_chain_id(rpc_url: &str) -> Result<u64, String> {
+    let value = rpc::rpc(&rpc::agent(), rpc_url, "eth_chainId", json!([]))?;
+    let text = value.as_str().ok_or("chain id is not a string")?;
+    parse_quantity(text)
+}
+
+struct LogFile(File);
+
+struct LogWriter(File);
+
+impl<'a> MakeWriter<'a> for LogFile {
+    type Writer = LogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LogWriter(self.0.try_clone().expect("relayer log"))
+    }
+}
+
+impl Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.0.write(buf)?;
+        self.0.flush()?;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
     }
 }
 
@@ -113,5 +238,5 @@ fn require_address(raw: &str) -> Result<String, String> {
 }
 
 fn usage() -> String {
-    "usage:\n  wallet status --config <file>\n  wallet ui --config <file>\n  wallet balance get --config <file> <address> <asset>\n  wallet balance set --config <file> <address> <asset> <amount>".into()
+    "usage:\n  wallet status --config <file>\n  wallet ui --config <file>\n  wallet register --config <file>\n  wallet watch --config <file>\n  wallet balance get --config <file> <address> <asset>\n  wallet balance set --config <file> <address> <asset> <amount>".into()
 }

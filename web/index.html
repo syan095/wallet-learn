@@ -5,7 +5,7 @@
   <title>wallet</title>
   <style>
     body { font-family: ui-sans-serif, system-ui, sans-serif; margin: 24px; color: #1c1917; background: #fafaf9; }
-    main { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 24px; }
+    main { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; align-items: start; }
     section { background: white; border: 1px solid #e7e5e4; border-radius: 12px; padding: 16px 20px; min-width: 0; }
     p, td, th { overflow-wrap: anywhere; }
     h1 { font-size: 18px; margin: 0 0 12px; }
@@ -14,10 +14,41 @@
     ol { padding-left: 18px; word-break: break-all; font-family: ui-monospace, monospace; font-size: 12px; }
     .muted { color: #78716c; }
     .error { color: #b91c1c; }
+    .account-row { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+    .account-row p { margin: 0; min-width: 0; }
+    #deposit-form { margin-top: 12px; }
+    #feed { max-height: 16em; overflow: auto; margin: 0; }
   </style>
 </head>
 <body>
 <main>
+  <section id="account-panel">
+    <div class="account-row">
+      <label>账户 <select id="account"></select></label>
+      <button id="register" type="button" hidden>Register</button>
+      <p id="deposit-line"></p>
+    </div>
+    <table>
+      <thead><tr><th></th><th>ETH</th><th>TEST</th></tr></thead>
+      <tbody>
+        <tr><th>Ledger</th><td id="ledger-eth"></td><td id="ledger-test"></td></tr>
+        <tr><th>Anvil</th><td id="anvil-eth"></td><td id="anvil-test"></td></tr>
+      </tbody>
+    </table>
+    <div id="deposit-form" hidden>
+      <select id="token">
+        <option value="ETH">ETH</option>
+        <option value="TEST">TEST</option>
+      </select>
+      <input id="amount" inputmode="decimal" placeholder="amount">
+      <button id="deposit" type="button">Deposit</button>
+      <p id="deposit-error" class="error"></p>
+    </div>
+  </section>
+  <section id="log">
+    <h1>用户信息日志</h1>
+    <ol id="feed"></ol>
+  </section>
   <section id="users">
     <h1>User Balances</h1>
     <p id="relayer-idle" class="muted">尚未扫块</p>
@@ -36,9 +67,143 @@
   </section>
 </main>
 <script>
+let testDecimals = null;
+let selected = "";
+let anvilEthRaw = "0";
+let anvilTestRaw = "0";
+function formatUnits(raw, decimals) {
+  if (raw == null) return "";
+  const digits = String(raw).replace(/^0+/, "") || "0";
+  if (digits === "0") return "0";
+  if (digits.length <= decimals) {
+    const frac = digits.padStart(decimals, "0").replace(/0+$/, "");
+    return frac ? "0." + frac : "0";
+  }
+  const split = digits.length - decimals;
+  const frac = digits.slice(split).replace(/0+$/, "");
+  return frac ? digits.slice(0, split) + "." + frac : digits.slice(0, split);
+}
+function showAmount(raw, decimals) {
+  if (raw == null) return "";
+  if (String(raw).replace(/^0+/, "") === "" || String(raw) === "0") return "0";
+  if (decimals == null) return "decimals unavailable";
+  return formatUnits(raw, decimals);
+}
+function parseUnits(text, decimals) {
+  text = text.trim();
+  if (!/^\d+(\.\d+)?$/.test(text)) return null;
+  const parts = text.split(".");
+  const frac = parts[1] || "";
+  if (frac.length > decimals) return null;
+  const joined = (parts[0] + frac.padEnd(decimals, "0")).replace(/^0+/, "");
+  return joined || "0";
+}
+function lessThan(left, right) {
+  left = String(left).replace(/^0+/, "") || "0";
+  right = String(right).replace(/^0+/, "") || "0";
+  if (left.length !== right.length) return left.length < right.length;
+  return left < right;
+}
+function prefix(user) {
+  return user.slice(0, 7) + "...";
+}
+function eventLine(event) {
+  const head = prefix(event.user);
+  const token = event.token;
+  const scale = token === "ETH" ? 18 : testDecimals;
+  if (event.kind === "pending") {
+    return head + " deposit tx pending: block: " + event.block + ", tx: " + event.tx + ", token: " + token;
+  }
+  if (event.kind === "onchain") {
+    return head + " deposit on-chain: block: " + event.block + ", token: " + token;
+  }
+  if (event.kind === "seen") {
+    return head + " deposit seen by Wallet. Processing: depositId: " + event.deposit_id + ", token: " + token;
+  }
+  if (event.kind === "succeeded") {
+    return head + " deposit succeeded: depositId: " + event.deposit_id + ", token: " + token + ", amount: " + showAmount(event.amount, scale);
+  }
+  return head + " account credited: token: " + token + ", amount: " + showAmount(event.amount, scale);
+}
+function renderFeed(events) {
+  const list = document.getElementById("feed");
+  list.replaceChildren();
+  for (const event of events || []) {
+    const item = document.createElement("li");
+    item.textContent = eventLine(event);
+    list.append(item);
+  }
+}
+async function loadAccounts() {
+  const response = await fetch("/api/accounts");
+  const data = await response.json();
+  const select = document.getElementById("account");
+  select.replaceChildren();
+  for (const account of data.accounts) {
+    const option = document.createElement("option");
+    option.value = account.address;
+    option.textContent = account.label + " " + account.address.slice(0, 7) + "...";
+    select.append(option);
+  }
+  selected = select.value;
+  select.onchange = () => { selected = select.value; loadAccount(); };
+}
+async function loadAccount() {
+  if (!selected) return;
+  const response = await fetch("/api/account?address=" + selected);
+  const data = await response.json();
+  testDecimals = data.test_decimals;
+  anvilEthRaw = data.anvil_eth || "0";
+  anvilTestRaw = data.anvil_test || "0";
+  document.getElementById("ledger-eth").textContent = showAmount(data.ledger_eth, 18);
+  document.getElementById("ledger-test").textContent = showAmount(data.ledger_test, testDecimals);
+  document.getElementById("anvil-eth").textContent = showAmount(data.anvil_eth, 18);
+  document.getElementById("anvil-test").textContent = showAmount(data.anvil_test, testDecimals);
+  const line = document.getElementById("deposit-line");
+  const form = document.getElementById("deposit-form");
+  const register = document.getElementById("register");
+  if (data.registered) {
+    line.textContent = data.deposit_address;
+    form.hidden = false;
+    register.hidden = true;
+  } else {
+    line.textContent = "";
+    form.hidden = true;
+    register.hidden = false;
+  }
+}
+document.getElementById("register").onclick = async () => {
+  await fetch("/api/register", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ address: selected }),
+  });
+  loadAccount();
+};
+document.getElementById("deposit").onclick = async () => {
+  const error = document.getElementById("deposit-error");
+  const token = document.getElementById("token").value;
+  const scale = token === "ETH" ? 18 : testDecimals;
+  const raw = scale == null ? null : parseUnits(document.getElementById("amount").value, scale);
+  const balance = token === "ETH" ? anvilEthRaw : anvilTestRaw;
+  if (raw == null || !lessThan(raw, balance)) {
+    error.textContent = "amount must be below the anvil balance";
+    return;
+  }
+  error.textContent = "";
+  const response = await fetch("/api/deposit", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ address: selected, token: token, amount: raw }),
+  });
+  if (!response.ok) error.textContent = await response.text();
+};
+loadAccounts().then(loadAccount);
 async function pull() {
   const response = await fetch("/api/status");
   const data = await response.json();
+  if (data.test_decimals != null) testDecimals = data.test_decimals;
+  renderFeed(data.events);
   const idle = document.getElementById("relayer-idle");
   const head = document.getElementById("relayer-head");
   const relayerTxs = document.getElementById("relayer-txs");
@@ -56,7 +221,11 @@ async function pull() {
   rows.replaceChildren();
   for (const user of data.users) {
     const tr = document.createElement("tr");
-    for (const text of [user.deposit_address, user.eth, user.test]) {
+    for (const text of [
+      user.deposit_address,
+      showAmount(user.eth, 18),
+      showAmount(user.test, testDecimals),
+    ]) {
       const td = document.createElement("td");
       td.textContent = text;
       tr.append(td);

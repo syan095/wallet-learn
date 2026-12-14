@@ -1,25 +1,26 @@
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process;
-use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    env,
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process,
+    sync::Arc,
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use alloy_primitives::Address;
-use rusqlite::params;
-use serde_json::{Value, json};
+use rusqlite::{Connection, params};
+use serde_json::{Value, from_slice, from_str, json};
 
-use wallet_learn::rpc::format_hash;
-use wallet_learn::status;
-use wallet_learn::store::Store;
+use wallet_learn::{ledger::BlockCommit, rpc::format_hash, status, store::Store};
 
 fn temp_db() -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("wallet-ui-{}-{nanos}.db", process::id()))
+    env::temp_dir().join(format!("wallet-ui-{}-{nanos}.db", process::id()))
 }
 
 fn hash(byte: u8) -> [u8; 32] {
@@ -28,8 +29,20 @@ fn hash(byte: u8) -> [u8; 32] {
     hash
 }
 
-fn insert_user(path: &std::path::Path, id: &str, address: &str, index: i64) {
-    let conn = rusqlite::Connection::open(path).unwrap();
+fn commit(store: &Store, number: u64, hash: [u8; 32], txs: &[[u8; 32]]) {
+    store
+        .commit_block(&BlockCommit {
+            number,
+            hash,
+            parent_hash: [0; 32],
+            tx_hashes: txs.to_vec(),
+            credits: vec![],
+        })
+        .unwrap();
+}
+
+fn insert_user(path: &Path, id: &str, address: &str, index: i64) {
+    let conn = Connection::open(path).unwrap();
     conn.execute(
         "INSERT INTO users (id, deposit_address, derivation_index) VALUES (?1, ?2, ?3)",
         params![id, address, index],
@@ -39,6 +52,16 @@ fn insert_user(path: &std::path::Path, id: &str, address: &str, index: i64) {
 
 fn address(index: i64) -> String {
     format!("0x{index:040x}")
+}
+
+fn page(store: Store, rpc: String, token: String) -> status::Page {
+    status::Page {
+        store: Arc::new(store),
+        rpc_url: rpc,
+        token_asset: token,
+        accounts: Vec::new(),
+        wallet_url: "http://127.0.0.1:1".into(),
+    }
 }
 
 fn http_get(addr: SocketAddr, path: &str) -> String {
@@ -97,7 +120,7 @@ fn spawn_rpc(handler: impl Fn(Value) -> Value + Send + 'static) -> String {
             if body.is_empty() {
                 continue;
             }
-            let request: Value = serde_json::from_slice(&body).unwrap();
+            let request: Value = from_slice(&body).unwrap();
             let result = handler(request.clone());
             let response = json!({
                 "jsonrpc": "2.0",
@@ -119,6 +142,7 @@ fn block_json(number: u64, hash: [u8; 32], txs: &[[u8; 32]]) -> Value {
     json!({
         "number": format!("0x{number:x}"),
         "hash": format_hash(&hash),
+        "parentHash": format_hash(&[0; 32]),
         "transactions": txs.iter().map(|tx| json!({"hash": format_hash(tx)})).collect::<Vec<_>>(),
     })
 }
@@ -146,16 +170,16 @@ fn registered_users_and_relayer_come_from_the_ledger() {
     store.set_balance("outsider", "eth", "999").unwrap();
 
     let rpc = "http://127.0.0.1:1";
-    let addr = status::spawn("127.0.0.1:0", Arc::new(store), rpc.into(), checksum).unwrap();
-    let body: Value = serde_json::from_str(&http_get(addr, "/api/status")).unwrap();
+    let addr = status::spawn("127.0.0.1:0", page(store, rpc.into(), checksum)).unwrap();
+    let body: Value = from_str(&http_get(addr, "/api/status")).unwrap();
 
     let users = body["users"].as_array().unwrap();
     assert_eq!(users.len(), 20);
     assert_eq!(users[0]["deposit_address"], address(0));
-    assert_eq!(users[0]["eth"], "1.5");
+    assert_eq!(users[0]["eth"], "1500000000000000000");
     assert_eq!(users[0]["test"], "0");
     assert_eq!(users[1]["deposit_address"], address(1));
-    assert_eq!(users[1]["eth"], "0.000000000000000001");
+    assert_eq!(users[1]["eth"], "1");
     assert_eq!(users[1]["test"], "0");
     assert!(!body.to_string().contains(&address(20)));
     assert!(!body.to_string().contains("outsider"));
@@ -171,6 +195,8 @@ fn registered_users_and_relayer_come_from_the_ledger() {
     assert!(page.contains("尚未扫块"));
     assert!(page.contains("id=\"anvil-error\""));
     assert!(page.contains("id=\"user-rows\""));
+    assert!(page.contains("function formatUnits"));
+    assert!(!page.contains("0x8c0b40c5747191c0f8247b1705621255137bbce869deaad53930d0060e18561e"));
     assert_ne!(
         page.find("id=\"anvil-error\""),
         page.find("id=\"user-rows\"")
@@ -183,15 +209,13 @@ fn relayer_lists_newest_hash_first() {
     let store = Store::open(&path).unwrap();
     let a = hash(1);
     let b = hash(2);
-    store.apply_block(12, &hash(12), &[a, b]).unwrap();
+    commit(&store, 12, hash(12), &[a, b]);
     let addr = status::spawn(
         "127.0.0.1:0",
-        Arc::new(store),
-        "http://127.0.0.1:1".into(),
-        "0x0".into(),
+        page(store, "http://127.0.0.1:1".into(), "0x0".into()),
     )
     .unwrap();
-    let body: Value = serde_json::from_str(&http_get(addr, "/api/status")).unwrap();
+    let body: Value = from_str(&http_get(addr, "/api/status")).unwrap();
     assert_eq!(body["relayer"]["scanning"], true);
     assert_eq!(body["relayer"]["block_number"], 12);
     assert_eq!(body["relayer"]["block_hash"], format_hash(&hash(12)));
@@ -217,8 +241,8 @@ fn anvil_panel_walks_blocks_and_stays_apart_from_the_ledger() {
     });
     let path = temp_db();
     let store = Store::open(&path).unwrap();
-    let addr = status::spawn("127.0.0.1:0", Arc::new(store), rpc, "0x0".into()).unwrap();
-    let body: Value = serde_json::from_str(&http_get(addr, "/api/status")).unwrap();
+    let addr = status::spawn("127.0.0.1:0", page(store, rpc, "0x0".into())).unwrap();
+    let body: Value = from_str(&http_get(addr, "/api/status")).unwrap();
     assert_eq!(body["anvil"]["ok"], true);
     assert_eq!(body["anvil"]["block_number"], 2);
     assert_eq!(body["anvil"]["block_hash"], format_hash(&hash(202)));
@@ -238,8 +262,8 @@ fn anvil_panel_walks_blocks_and_stays_apart_from_the_ledger() {
     });
     let path = temp_db();
     let store = Store::open(&path).unwrap();
-    let addr = status::spawn("127.0.0.1:0", Arc::new(store), rpc, "0x0".into()).unwrap();
-    let body: Value = serde_json::from_str(&http_get(addr, "/api/status")).unwrap();
+    let addr = status::spawn("127.0.0.1:0", page(store, rpc, "0x0".into())).unwrap();
+    let body: Value = from_str(&http_get(addr, "/api/status")).unwrap();
     assert_eq!(body["anvil"]["transactions"], json!([format_hash(&only)]));
 }
 
@@ -249,20 +273,22 @@ fn ledger_side_survives_rpc_failure_and_a_lagging_tip() {
     let store = Store::open(&path).unwrap();
     insert_user(&path, "0", &address(0), 0);
     store.set_balance("0", "eth", "2").unwrap();
-    store.apply_block(4, &hash(4), &[hash(8)]).unwrap();
+    commit(&store, 4, hash(4), &[hash(8)]);
     let before = store.balance("0", "eth").unwrap();
     let tip = store.tip().unwrap().unwrap().number;
     let scanned = store.scanned_txs().unwrap();
 
     let addr = status::spawn(
         "127.0.0.1:0",
-        Arc::new(store),
-        "http://127.0.0.1:1".into(),
-        "0x0000000000000000000000000000000000000001".into(),
+        page(
+            store,
+            "http://127.0.0.1:1".into(),
+            "0x0000000000000000000000000000000000000001".into(),
+        ),
     )
     .unwrap();
-    let first: Value = serde_json::from_str(&http_get(addr, "/api/status")).unwrap();
-    let second: Value = serde_json::from_str(&http_get(addr, "/api/status")).unwrap();
+    let first: Value = from_str(&http_get(addr, "/api/status")).unwrap();
+    let second: Value = from_str(&http_get(addr, "/api/status")).unwrap();
     assert_eq!(first, second);
     assert_eq!(first["anvil"]["ok"], false);
     assert!(first["anvil"].get("block_number").is_none());
@@ -280,9 +306,9 @@ fn ledger_side_survives_rpc_failure_and_a_lagging_tip() {
     let path = temp_db();
     let store = Store::open(&path).unwrap();
     insert_user(&path, "0", &address(0), 0);
-    store.apply_block(4, &hash(4), &[]).unwrap();
-    let addr = status::spawn("127.0.0.1:0", Arc::new(store), rpc, "0x0".into()).unwrap();
-    let body: Value = serde_json::from_str(&http_get(addr, "/api/status")).unwrap();
+    commit(&store, 4, hash(4), &[]);
+    let addr = status::spawn("127.0.0.1:0", page(store, rpc, "0x0".into())).unwrap();
+    let body: Value = from_str(&http_get(addr, "/api/status")).unwrap();
     assert_eq!(body["relayer"]["block_number"], 4);
     assert_eq!(body["anvil"]["block_number"], 9);
     assert_eq!(body["users"][0]["deposit_address"], address(0));

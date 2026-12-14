@@ -6,6 +6,8 @@ import {TestToken} from "../src/TestToken.sol";
 import {Vault} from "../src/Vault.sol";
 
 contract VaultTest is Test {
+    event Transfer(address indexed from, address indexed to, uint256 value);
+
     Vault internal vault;
     TestToken internal token;
 
@@ -97,6 +99,8 @@ contract VaultTest is Test {
     function test_tokenTransferMovesBalance() public {
         vm.prank(owner);
         token.mint(address(this), 8 ether);
+        vm.expectEmit(true, true, false, true, address(token));
+        emit Transfer(address(this), recipient, 3 ether);
         assertTrue(token.transfer(recipient, 3 ether));
         assertEq(token.balanceOf(address(this)), 5 ether);
         assertEq(token.balanceOf(recipient), 3 ether);

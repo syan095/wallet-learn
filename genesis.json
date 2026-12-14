@@ -26,28 +26,28 @@
   "difficulty": "0x0",
   "alloc": {
     "0x36e6c79e20091afb64e337f0738704f7fe36327f": {
-      "balance": "0x8ac7230489e80000"
+      "balance": "0x3635c9adc5dea00000"
     },
     "0xb8881ac12d9791b9721b7bd9376e54bf67c4c3d3": {
-      "balance": "0x8ac7230489e80000"
+      "balance": "0x3635c9adc5dea00000"
     },
     "0x21a673d0232eef4aa6a73435985df09651504229": {
-      "balance": "0xde0b6b3a7640000"
+      "balance": "0x3635c9adc5dea00000"
     },
     "0xdc3ee1fff69720463710f0e14f4b5c0cf600d737": {
-      "balance": "0xde0b6b3a7640000"
+      "balance": "0x3635c9adc5dea00000"
     },
     "0xf24c59b31340e229f4b8f315ee5fa4769873ba73": {
-      "balance": "0xde0b6b3a7640000"
+      "balance": "0x3635c9adc5dea00000"
     },
     "0xb139c826faf2954ff74cf51bc892352666c778d8": {
-      "balance": "0xde0b6b3a7640000"
+      "balance": "0x3635c9adc5dea00000"
     },
     "0xfe6e71f2ea19dc2382e3774ffab512a11599a1f1": {
-      "balance": "0xde0b6b3a7640000"
+      "balance": "0x3635c9adc5dea00000"
     },
     "0x0535b91b26437c62dd68cc35854c7608db8bad83": {
-      "balance": "0x2b5e3af16b1880000"
+      "balance": "0x3635c9adc5dea00000"
     }
   }
 }

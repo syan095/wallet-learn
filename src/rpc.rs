@@ -61,6 +61,41 @@ pub fn rpc(agent: &Agent, rpc_url: &str, method: &str, params: Value) -> Result<
         .ok_or_else(|| "rpc response has no result".to_string())
 }
 
+pub struct Header {
+    pub number: u64,
+    pub hash: [u8; 32],
+    pub parent_hash: [u8; 32],
+}
+
+pub fn parse_header(value: &Value) -> Result<Header, String> {
+    if value.is_null() {
+        return Err("block is null".to_string());
+    }
+    let number = parse_quantity(
+        value
+            .get("number")
+            .and_then(Value::as_str)
+            .ok_or("block has no number")?,
+    )?;
+    let hash = parse_hash(
+        value
+            .get("hash")
+            .and_then(Value::as_str)
+            .ok_or("block has no hash")?,
+    )?;
+    let parent_hash = parse_hash(
+        value
+            .get("parentHash")
+            .and_then(Value::as_str)
+            .ok_or("block has no parentHash")?,
+    )?;
+    Ok(Header {
+        number,
+        hash,
+        parent_hash,
+    })
+}
+
 pub fn parse_block(value: &Value) -> Result<Block, String> {
     if value.is_null() {
         return Err("block is null".to_string());

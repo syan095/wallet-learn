@@ -1,61 +1,332 @@
-use std::{io::ErrorKind, time::Duration};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    io::ErrorKind,
+    time::Duration,
+};
 
 use serde_json::{Value, from_str, json};
 use tungstenite::{Error, Message, connect, stream::MaybeTlsStream};
 use ureq::Agent;
 
 use crate::{
-    chain::{Block, Chain},
-    ledger::Ledger,
-    rpc::{self, attach_receipts, parse_block, parse_quantity},
+    chain::{Block, Chain, ChainError},
+    ledger::{Ledger, NEGATIVE_UNWIND, ReceiptBlock},
+    rpc::{self, Header, attach_receipts, parse_block, parse_header, parse_quantity},
 };
 
-pub fn catch_up<S: Ledger>(
+#[derive(Debug)]
+pub enum FollowError {
+    Fatal(String),
+    Retry(String),
+}
+
+impl Display for FollowError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        match self {
+            Self::Fatal(err) | Self::Retry(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl FollowError {
+    pub fn is_fatal(&self) -> bool {
+        matches!(self, Self::Fatal(_))
+    }
+}
+
+pub fn catch_up<S, F, H>(
     chain: &mut Chain<S>,
     head: Block,
-    mut fetch: impl FnMut(u64) -> Result<Block, String>,
-) -> Result<(), String> {
-    match chain.ledger.tip()? {
-        None => chain.import_block(&head).map_err(|err| err.to_string())?,
-        Some(tip) if tip.number < head.number => {
-            for number in (tip.number + 1)..head.number {
-                let block = fetch(number)?;
-                if block.number != number {
-                    return Err(format!("block {number} returned as {}", block.number));
-                }
-                chain.import_block(&block).map_err(|err| err.to_string())?;
-            }
-            chain.import_block(&head).map_err(|err| err.to_string())?;
-        }
-        Some(_) => {}
+    max_rewind_depth: u64,
+    mut fetch: F,
+    mut header: H,
+) -> Result<(), FollowError>
+where
+    S: Ledger,
+    F: FnMut(u64) -> Result<Block, String>,
+    H: FnMut([u8; 32]) -> Result<Header, String>,
+{
+    let Some(tip) = chain.ledger.tip().map_err(FollowError::Retry)? else {
+        return chain.import_block(&head).map_err(follow_from_chain);
+    };
+    if head.hash == tip.hash {
+        return Ok(());
     }
+    if let Some(number) = chain
+        .ledger
+        .block_number(&head.hash)
+        .map_err(FollowError::Retry)?
+    {
+        if number < tip.number {
+            let depth = tip.number - number;
+            if depth > max_rewind_depth {
+                return Err(fatal(
+                    &chain.ledger,
+                    format!("rewind of {depth} blocks exceeds max_rewind_depth {max_rewind_depth}"),
+                ));
+            }
+            return chain.unwind(&head.hash).map_err(follow_from_chain);
+        }
+    }
+    if head.number > tip.number && extends_tip(chain, &tip.hash, &head, &mut fetch)? {
+        return Ok(());
+    }
+    let (ancestor, ancestor_number) = find_ancestor(chain, &head, &mut header)?;
+    let depth = tip.number.saturating_sub(ancestor_number);
+    if depth > max_rewind_depth {
+        return Err(fatal(
+            &chain.ledger,
+            format!("rewind of {depth} blocks exceeds max_rewind_depth {max_rewind_depth}"),
+        ));
+    }
+    chain.unwind(&ancestor).map_err(follow_from_chain)?;
+    import_through(chain, ancestor_number + 1, &head, &mut fetch)
+}
+
+fn extends_tip<S, F>(
+    chain: &mut Chain<S>,
+    tip_hash: &[u8; 32],
+    head: &Block,
+    fetch: &mut F,
+) -> Result<bool, FollowError>
+where
+    S: Ledger,
+    F: FnMut(u64) -> Result<Block, String>,
+{
+    let tip = chain.ledger.tip().map_err(FollowError::Retry)?;
+    let Some(tip) = tip else {
+        return Ok(false);
+    };
+    if head.number == tip.number + 1 {
+        if head.parent_hash != *tip_hash {
+            return Ok(false);
+        }
+        chain.import_block(head).map_err(follow_from_chain)?;
+        return Ok(true);
+    }
+    let next = fetch(tip.number + 1).map_err(FollowError::Retry)?;
+    if next.number != tip.number + 1 {
+        return Err(FollowError::Retry(format!(
+            "block {} returned as {}",
+            tip.number + 1,
+            next.number
+        )));
+    }
+    if next.parent_hash != *tip_hash {
+        return Ok(false);
+    }
+    chain.import_block(&next).map_err(follow_from_chain)?;
+    import_through(chain, tip.number + 2, head, fetch)?;
+    Ok(true)
+}
+
+fn import_through<S, F>(
+    chain: &mut Chain<S>,
+    from_number: u64,
+    head: &Block,
+    fetch: &mut F,
+) -> Result<(), FollowError>
+where
+    S: Ledger,
+    F: FnMut(u64) -> Result<Block, String>,
+{
+    if head.number < from_number {
+        return Ok(());
+    }
+    let mut number = from_number;
+    while number < head.number {
+        let block = fetch(number).map_err(FollowError::Retry)?;
+        if block.number != number {
+            return Err(FollowError::Retry(format!(
+                "block {number} returned as {}",
+                block.number
+            )));
+        }
+        chain.import_block(&block).map_err(follow_from_chain)?;
+        number += 1;
+    }
+    chain.import_block(head).map_err(follow_from_chain)?;
     Ok(())
 }
 
-pub fn catch_up_rpc<S: Ledger>(chain: &mut Chain<S>, rpc_url: &str) -> Result<(), String> {
+fn find_ancestor<S, H>(
+    chain: &Chain<S>,
+    head: &Block,
+    header: &mut H,
+) -> Result<([u8; 32], u64), FollowError>
+where
+    S: Ledger,
+    H: FnMut([u8; 32]) -> Result<Header, String>,
+{
+    let Some(min) = chain
+        .ledger
+        .min_block_number()
+        .map_err(FollowError::Retry)?
+    else {
+        return Err(fatal(
+            &chain.ledger,
+            "rewind did not find a saved ancestor".to_string(),
+        ));
+    };
+    let mut current = Header {
+        number: head.number,
+        hash: head.hash,
+        parent_hash: head.parent_hash,
+    };
+    loop {
+        if let Some(number) = chain
+            .ledger
+            .block_number(&current.hash)
+            .map_err(FollowError::Retry)?
+        {
+            return Ok((current.hash, number));
+        }
+        if let Some(number) = chain
+            .ledger
+            .block_number(&current.parent_hash)
+            .map_err(FollowError::Retry)?
+        {
+            return Ok((current.parent_hash, number));
+        }
+        if current.number < min || current.number.saturating_sub(1) < min {
+            return Err(fatal(
+                &chain.ledger,
+                "rewind did not find a saved ancestor".to_string(),
+            ));
+        }
+        let parent = header(current.parent_hash).map_err(FollowError::Retry)?;
+        if parent.hash != current.parent_hash {
+            return Err(FollowError::Retry(
+                "header hash does not match parent".into(),
+            ));
+        }
+        if parent.number >= current.number {
+            return Err(FollowError::Retry("parent is not lower".into()));
+        }
+        if parent.number < min
+            && chain
+                .ledger
+                .block_number(&parent.hash)
+                .map_err(FollowError::Retry)?
+                .is_none()
+        {
+            return Err(fatal(
+                &chain.ledger,
+                "rewind did not find a saved ancestor".to_string(),
+            ));
+        }
+        current = parent;
+    }
+}
+
+fn follow_from_chain(err: ChainError) -> FollowError {
+    match err {
+        ChainError::Negative => FollowError::Fatal(err.to_string()),
+        other => FollowError::Retry(other.to_string()),
+    }
+}
+
+pub fn catch_up_rpc<S: Ledger>(
+    chain: &mut Chain<S>,
+    rpc_url: &str,
+    max_rewind_depth: u64,
+) -> Result<(), FollowError> {
     let agent = rpc::agent();
-    let head = load_block(&agent, rpc_url, "latest")?;
-    catch_up(chain, head, |number| {
-        load_block(&agent, rpc_url, &format!("0x{number:x}"))
-    })
+    let head = load_block(&agent, rpc_url, "latest").map_err(FollowError::Retry)?;
+    catch_up(
+        chain,
+        head,
+        max_rewind_depth,
+        |number| load_block(&agent, rpc_url, &format!("0x{number:x}")),
+        |hash| load_header(&agent, rpc_url, hash),
+    )?;
+    finalize_rpc(chain, rpc_url)
 }
 
 pub fn apply_new_head<S: Ledger>(
     chain: &mut Chain<S>,
     rpc_url: &str,
     number: u64,
-) -> Result<(), String> {
-    let start = match chain.ledger.tip()? {
-        Some(tip) if number <= tip.number => return Ok(()),
-        Some(tip) => tip.number + 1,
-        None => number,
-    };
+    max_rewind_depth: u64,
+) -> Result<(), FollowError> {
     let agent = rpc::agent();
-    for height in start..=number {
-        let block = load_block(&agent, rpc_url, &format!("0x{height:x}"))?;
-        chain.import_block(&block).map_err(|err| err.to_string())?;
+    let head = load_block(&agent, rpc_url, &format!("0x{number:x}")).map_err(FollowError::Retry)?;
+    catch_up(
+        chain,
+        head,
+        max_rewind_depth,
+        |height| load_block(&agent, rpc_url, &format!("0x{height:x}")),
+        |hash| load_header(&agent, rpc_url, hash),
+    )?;
+    finalize_rpc(chain, rpc_url)
+}
+
+fn finalize_rpc<S: Ledger>(chain: &mut Chain<S>, rpc_url: &str) -> Result<(), FollowError> {
+    let agent = rpc::agent();
+    let value = rpc::rpc(
+        &agent,
+        rpc_url,
+        "eth_getBlockByNumber",
+        json!(["finalized", false]),
+    )
+    .map_err(FollowError::Retry)?;
+    if value.is_null() {
+        return Ok(());
     }
-    Ok(())
+    let header = parse_header(&value).map_err(FollowError::Retry)?;
+    let txs = chain
+        .ledger
+        .pending_txs_until(&header.hash)
+        .map_err(FollowError::Retry)?;
+    let mut receipts = Vec::new();
+    for tx_hash in txs {
+        if let Some(receipt) = load_receipt(&agent, rpc_url, tx_hash).map_err(FollowError::Retry)? {
+            receipts.push(receipt);
+        }
+    }
+    match chain.ledger.finalize_to(&header.hash, &receipts) {
+        Ok(()) => Ok(()),
+        Err(err) if err == NEGATIVE_UNWIND => Err(FollowError::Fatal(err)),
+        Err(err) => Err(FollowError::Retry(err)),
+    }
+}
+
+fn load_receipt(
+    agent: &Agent,
+    rpc_url: &str,
+    tx_hash: [u8; 32],
+) -> Result<Option<ReceiptBlock>, String> {
+    let value = rpc::rpc(
+        agent,
+        rpc_url,
+        "eth_getTransactionReceipt",
+        json!([rpc::format_hash(&tx_hash)]),
+    )?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    let block_hash = rpc::parse_hash(
+        value
+            .get("blockHash")
+            .and_then(Value::as_str)
+            .ok_or("receipt has no blockHash")?,
+    )?;
+    let block_number = parse_quantity(
+        value
+            .get("blockNumber")
+            .and_then(Value::as_str)
+            .ok_or("receipt has no blockNumber")?,
+    )?;
+    Ok(Some(ReceiptBlock {
+        tx_hash,
+        block_hash,
+        block_number,
+    }))
+}
+
+fn fatal<S: Ledger>(ledger: &S, message: String) -> FollowError {
+    let _ = ledger.record_error(&message);
+    FollowError::Fatal(message)
 }
 
 pub fn load_block(agent: &Agent, rpc_url: &str, tag: &str) -> Result<Block, String> {
@@ -70,12 +341,23 @@ pub fn load_block(agent: &Agent, rpc_url: &str, tag: &str) -> Result<Block, Stri
     Ok(block)
 }
 
+pub fn load_header(agent: &Agent, rpc_url: &str, hash: [u8; 32]) -> Result<Header, String> {
+    let value = rpc::rpc(
+        agent,
+        rpc_url,
+        "eth_getBlockByHash",
+        json!([rpc::format_hash(&hash), false]),
+    )?;
+    parse_header(&value)
+}
+
 pub fn subscribe_once<S: Ledger>(
     chain: &mut Chain<S>,
     rpc_url: &str,
     ws_url: &str,
-) -> Result<(), String> {
-    let (mut socket, _) = connect(ws_url).map_err(|err| err.to_string())?;
+    max_rewind_depth: u64,
+) -> Result<(), FollowError> {
+    let (mut socket, _) = connect(ws_url).map_err(|err| FollowError::Retry(err.to_string()))?;
     if let MaybeTlsStream::Plain(tcp) = socket.get_mut() {
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(1)));
     }
@@ -87,18 +369,18 @@ pub fn subscribe_once<S: Ledger>(
     });
     socket
         .send(Message::text(request.to_string()))
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| FollowError::Retry(err.to_string()))?;
     loop {
         match socket.read() {
             Ok(Message::Text(text)) => {
-                if on_socket_text(chain, rpc_url, &text)? {
+                if on_socket_text(chain, rpc_url, &text, max_rewind_depth)? {
                     return Ok(());
                 }
             }
             Ok(Message::Ping(data)) => {
                 socket
                     .send(Message::Pong(data))
-                    .map_err(|err| err.to_string())?;
+                    .map_err(|err| FollowError::Retry(err.to_string()))?;
             }
             Ok(Message::Close(_)) => return Ok(()),
             Ok(_) => {}
@@ -107,7 +389,7 @@ pub fn subscribe_once<S: Ledger>(
             {
                 return Ok(());
             }
-            Err(err) => return Err(err.to_string()),
+            Err(err) => return Err(FollowError::Retry(err.to_string())),
         }
     }
 }
@@ -116,8 +398,9 @@ fn on_socket_text<S: Ledger>(
     chain: &mut Chain<S>,
     rpc_url: &str,
     text: &str,
-) -> Result<bool, String> {
-    let value: Value = from_str(text).map_err(|err| err.to_string())?;
+    max_rewind_depth: u64,
+) -> Result<bool, FollowError> {
+    let value: Value = from_str(text).map_err(|err| FollowError::Retry(err.to_string()))?;
     let Some(result) = value.pointer("/params/result") else {
         return Ok(false);
     };
@@ -125,8 +408,9 @@ fn on_socket_text<S: Ledger>(
         result
             .get("number")
             .and_then(Value::as_str)
-            .ok_or("new head has no number")?,
-    )?;
-    apply_new_head(chain, rpc_url, number)?;
+            .ok_or_else(|| FollowError::Retry("new head has no number".into()))?,
+    )
+    .map_err(FollowError::Retry)?;
+    apply_new_head(chain, rpc_url, number, max_rewind_depth)?;
     Ok(true)
 }

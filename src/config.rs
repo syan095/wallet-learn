@@ -18,6 +18,7 @@ pub struct Config {
     pub external_accounts: Vec<Address>,
     pub gas_station: Address,
     pub database_path: PathBuf,
+    pub max_rewind_depth: u64,
 }
 
 #[derive(Debug, Error)]

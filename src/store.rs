@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     io::Error as IoError,
     path::{Path, PathBuf},
@@ -9,10 +10,14 @@ use std::{
 use alloy_primitives::{Address, hex::encode};
 use rusqlite::{Connection, Error as SqliteError, ErrorCode, OpenFlags, Transaction, params};
 use thiserror::Error;
+use tracing::error;
 
 use crate::{
     deposit::deposit_address,
-    ledger::{BlockCommit, Credit, Ledger, Tip, add_amount},
+    ledger::{
+        BlockCommit, Credit, Ledger, NEGATIVE_UNWIND, ReceiptBlock, Tip, add_amount,
+        blocks_through, sub_amount,
+    },
 };
 
 #[derive(Debug, Error)]
@@ -33,6 +38,10 @@ pub enum StoreError {
     Conflict,
     #[error("{0}")]
     Deposit(String),
+    #[error("ancestor is not on the saved chain")]
+    NotOnChain,
+    #[error("unwind would make a balance negative")]
+    Negative,
 }
 
 pub struct Store {
@@ -50,12 +59,18 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(2))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        let balances_existed = table_exists(&conn, "balances")?;
+        let pending_existed = column_exists(&conn, "balances", "pending_amount")?;
+        let deposits_existed = table_exists(&conn, "deposits")?;
+        let status_existed = column_exists(&conn, "deposits", "status")?;
+        let cursor_existed = table_exists(&conn, "finalized_cursor")?;
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS balances (
                 user_id TEXT NOT NULL,
                 asset TEXT NOT NULL,
                 amount TEXT NOT NULL,
+                pending_amount TEXT NOT NULL DEFAULT '0',
                 PRIMARY KEY (user_id, asset)
             );
             CREATE TABLE IF NOT EXISTS users (
@@ -73,6 +88,7 @@ impl Store {
                 asset TEXT NOT NULL,
                 amount TEXT NOT NULL,
                 block_number INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
                 UNIQUE (chain_id, block_hash, tx_hash, log_index)
             );
             CREATE TABLE IF NOT EXISTS blocks (
@@ -81,6 +97,11 @@ impl Store {
                 parent_hash BLOB NOT NULL
             );
             CREATE TABLE IF NOT EXISTS chain_cursor (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                block_number INTEGER NOT NULL,
+                block_hash BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS finalized_cursor (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 block_number INTEGER NOT NULL,
                 block_hash BLOB NOT NULL
@@ -101,6 +122,26 @@ impl Store {
             CREATE UNIQUE INDEX IF NOT EXISTS users_derivation_index ON users(derivation_index);
             ",
         )?;
+        if balances_existed && !pending_existed {
+            conn.execute(
+                "ALTER TABLE balances ADD COLUMN pending_amount TEXT NOT NULL DEFAULT '0'",
+                [],
+            )?;
+        }
+        if deposits_existed && !status_existed {
+            conn.execute(
+                "ALTER TABLE deposits ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'",
+                [],
+            )?;
+            conn.execute("UPDATE deposits SET status = 'finalized'", [])?;
+        }
+        if !cursor_existed {
+            conn.execute(
+                "INSERT INTO finalized_cursor (id, block_number, block_hash)
+                 SELECT 1, block_number, block_hash FROM chain_cursor WHERE id = 1",
+                [],
+            )?;
+        }
         ensure_external_address(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -130,15 +171,21 @@ impl Store {
     }
 
     pub fn balance(&self, user_id: &str, asset: &str) -> Result<String, StoreError> {
-        let conn = self.lock();
-        let mut stmt =
-            conn.prepare("SELECT amount FROM balances WHERE user_id = ?1 AND asset = ?2")?;
-        let mut rows = stmt.query(params![user_id, asset])?;
-        if let Some(row) = rows.next()? {
-            Ok(row.get(0)?)
-        } else {
-            Ok("0".to_string())
-        }
+        read_amount(self, user_id, asset, "amount")
+    }
+
+    pub fn pending(&self, user_id: &str, asset: &str) -> Result<String, StoreError> {
+        read_amount(self, user_id, asset, "pending_amount")
+    }
+
+    pub fn set_pending(&self, user_id: &str, asset: &str, amount: &str) -> Result<(), StoreError> {
+        validate_amount(amount)?;
+        self.lock().execute(
+            "INSERT INTO balances (user_id, asset, amount, pending_amount) VALUES (?1, ?2, '0', ?3)
+             ON CONFLICT (user_id, asset) DO UPDATE SET pending_amount = excluded.pending_amount",
+            params![user_id, asset, amount],
+        )?;
+        Ok(())
     }
 
     pub fn business_rows_except_balances(&self) -> Result<u64, StoreError> {
@@ -196,6 +243,117 @@ impl Store {
                 block_number = excluded.block_number,
                 block_hash = excluded.block_hash",
             params![number, commit.hash.as_slice()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn unwind_to(&self, ancestor: &[u8; 32]) -> Result<(), StoreError> {
+        let conn = self.lock();
+        let tip = match conn.query_row(
+            "SELECT block_hash FROM chain_cursor WHERE id = 1",
+            [],
+            |row| row.get::<_, Vec<u8>>(0),
+        ) {
+            Ok(hash) => hash,
+            Err(SqliteError::QueryReturnedNoRows) => return Err(StoreError::NotOnChain),
+            Err(err) => return Err(err.into()),
+        };
+        let tip: [u8; 32] = tip.as_slice().try_into().map_err(|_| StoreError::Hash)?;
+        if tip == *ancestor {
+            return Ok(());
+        }
+        let tx = conn.unchecked_transaction()?;
+        let ancestor_number: i64 = match tx.query_row(
+            "SELECT number FROM blocks WHERE hash = ?1",
+            params![ancestor.as_slice()],
+            |row| row.get(0),
+        ) {
+            Ok(number) => number,
+            Err(SqliteError::QueryReturnedNoRows) => return Err(StoreError::NotOnChain),
+            Err(err) => return Err(err.into()),
+        };
+        let mut hash = tip;
+        let mut dropped = Vec::new();
+        while hash != *ancestor {
+            let parent: Vec<u8> = match tx.query_row(
+                "SELECT parent_hash FROM blocks WHERE hash = ?1",
+                params![hash.as_slice()],
+                |row| row.get(0),
+            ) {
+                Ok(parent) => parent,
+                Err(SqliteError::QueryReturnedNoRows) => return Err(StoreError::NotOnChain),
+                Err(err) => return Err(err.into()),
+            };
+            let parent: [u8; 32] = parent.as_slice().try_into().map_err(|_| StoreError::Hash)?;
+            dropped.push(hash);
+            hash = parent;
+        }
+        let mut credits = Vec::new();
+        for hash in &dropped {
+            let mut stmt = tx.prepare(
+                "SELECT user_id, asset, amount, status FROM deposits WHERE block_hash = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![hash.as_slice()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            if rows.iter().any(|(_, _, _, status)| status == "finalized") {
+                return Err(StoreError::Negative);
+            }
+            credits.extend(rows);
+        }
+        let mut pending_next: Vec<(String, String, String)> = Vec::new();
+        for (user_id, asset, amount, status) in &credits {
+            if status != "pending" {
+                continue;
+            }
+            let current = match tx.query_row(
+                "SELECT pending_amount FROM balances WHERE user_id = ?1 AND asset = ?2",
+                params![user_id, asset],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(amount) => amount,
+                Err(SqliteError::QueryReturnedNoRows) => "0".to_string(),
+                Err(err) => return Err(err.into()),
+            };
+            let already = pending_next
+                .iter()
+                .rev()
+                .find(|(id, name, _)| id == user_id && name == asset)
+                .map(|(_, _, amount)| amount.clone());
+            let current = already.unwrap_or(current);
+            let next = sub_amount(&current, amount).map_err(|_| StoreError::Negative)?;
+            pending_next.push((user_id.clone(), asset.clone(), next));
+        }
+        for (user_id, asset, next) in pending_next {
+            tx.execute(
+                "INSERT INTO balances (user_id, asset, amount, pending_amount)
+                 VALUES (?1, ?2, '0', ?3)
+                 ON CONFLICT (user_id, asset) DO UPDATE SET pending_amount = excluded.pending_amount",
+                params![user_id, asset, next],
+            )?;
+        }
+        for hash in &dropped {
+            tx.execute(
+                "DELETE FROM deposits WHERE block_hash = ?1",
+                params![hash.as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM blocks WHERE hash = ?1",
+                params![hash.as_slice()],
+            )?;
+        }
+        tx.execute(
+            "UPDATE chain_cursor SET block_number = ?1, block_hash = ?2 WHERE id = 1",
+            params![ancestor_number, ancestor.as_slice()],
         )?;
         tx.commit()?;
         Ok(())
@@ -393,8 +551,8 @@ fn apply_credit(tx: &Transaction<'_>, credit: &Credit) -> Result<(), StoreError>
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO deposits (
             deposit_id, chain_id, block_hash, tx_hash, log_index,
-            user_id, asset, amount, block_number
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            user_id, asset, amount, block_number, status
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending')",
         params![
             credit.deposit_id.as_slice(),
             chain_id,
@@ -411,7 +569,7 @@ fn apply_credit(tx: &Transaction<'_>, credit: &Credit) -> Result<(), StoreError>
         return Ok(());
     }
     let current = match tx.query_row(
-        "SELECT amount FROM balances WHERE user_id = ?1 AND asset = ?2",
+        "SELECT pending_amount FROM balances WHERE user_id = ?1 AND asset = ?2",
         params![credit.user_id, credit.asset],
         |row| row.get::<_, String>(0),
     ) {
@@ -421,8 +579,8 @@ fn apply_credit(tx: &Transaction<'_>, credit: &Credit) -> Result<(), StoreError>
     };
     let sum = add_amount(&current, &credit.amount).map_err(|_| StoreError::Amount)?;
     tx.execute(
-        "INSERT INTO balances (user_id, asset, amount) VALUES (?1, ?2, ?3)
-         ON CONFLICT (user_id, asset) DO UPDATE SET amount = excluded.amount",
+        "INSERT INTO balances (user_id, asset, amount, pending_amount) VALUES (?1, ?2, '0', ?3)
+         ON CONFLICT (user_id, asset) DO UPDATE SET pending_amount = excluded.pending_amount",
         params![credit.user_id, credit.asset, sum],
     )?;
     if let Some(payer) = credit.payer {
@@ -460,7 +618,7 @@ fn insert_event(tx: &Transaction<'_>, body: &str) -> Result<(), StoreError> {
     )?;
     tx.execute(
         "DELETE FROM deposit_events WHERE seq NOT IN (
-            SELECT seq FROM deposit_events ORDER BY seq DESC LIMIT 100
+            SELECT seq FROM deposit_events ORDER BY seq DESC LIMIT 1000
         )",
         [],
     )?;
@@ -506,6 +664,10 @@ impl Ledger for Store {
         Store::balance(self, user_id, asset).map_err(|err| err.to_string())
     }
 
+    fn pending(&self, user_id: &str, asset: &str) -> Result<String, String> {
+        Store::pending(self, user_id, asset).map_err(|err| err.to_string())
+    }
+
     fn accounts(&self) -> Result<Vec<(String, Address)>, String> {
         self.all_users()
             .map_err(|err| err.to_string())?
@@ -542,6 +704,45 @@ impl Ledger for Store {
             .map_err(|_| StoreError::Hash.to_string())
     }
 
+    fn block_number(&self, hash: &[u8; 32]) -> Result<Option<u64>, String> {
+        let conn = self.lock();
+        match conn.query_row(
+            "SELECT number FROM blocks WHERE hash = ?1",
+            params![hash.as_slice()],
+            |row| row.get::<_, i64>(0),
+        ) {
+            Ok(number) => u64::try_from(number)
+                .map(Some)
+                .map_err(|err| err.to_string()),
+            Err(SqliteError::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn min_block_number(&self) -> Result<Option<u64>, String> {
+        let conn = self.lock();
+        let number: Option<i64> = conn
+            .query_row("SELECT MIN(number) FROM blocks", [], |row| row.get(0))
+            .map_err(|err| err.to_string())?;
+        match number {
+            Some(number) => u64::try_from(number)
+                .map(Some)
+                .map_err(|err| err.to_string()),
+            None => Ok(None),
+        }
+    }
+
+    fn unwind_to(&self, ancestor: &[u8; 32]) -> Result<(), String> {
+        match Store::unwind_to(self, ancestor) {
+            Ok(()) => Ok(()),
+            Err(StoreError::Negative) => {
+                let _ = self.record_error(NEGATIVE_UNWIND);
+                Err(NEGATIVE_UNWIND.to_string())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
     fn deposit_count(&self) -> Result<u64, String> {
         self.lock()
             .query_row("SELECT COUNT(*) FROM deposits", [], |row| row.get(0))
@@ -552,6 +753,84 @@ impl Ledger for Store {
     fn scanned_txs(&self) -> Result<Vec<[u8; 32]>, String> {
         Store::scanned_txs(self).map_err(|err| err.to_string())
     }
+
+    fn finalize_to(&self, hash: &[u8; 32], receipts: &[ReceiptBlock]) -> Result<(), String> {
+        match finalize_deposits(self, hash, receipts) {
+            Ok(()) => Ok(()),
+            Err(StoreError::Negative) => {
+                let _ = self.record_error(NEGATIVE_UNWIND);
+                Err(NEGATIVE_UNWIND.to_string())
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn finalized_cursor(&self) -> Result<Option<Tip>, String> {
+        let conn = self.lock();
+        match conn.query_row(
+            "SELECT block_number, block_hash FROM finalized_cursor WHERE id = 1",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        ) {
+            Ok((number, hash)) => Ok(Some(Tip {
+                number: u64::try_from(number).map_err(|err| err.to_string())?,
+                hash: hash
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| StoreError::Hash.to_string())?,
+            })),
+            Err(SqliteError::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn deposit_state(&self, deposit_id: &[u8]) -> Result<Option<String>, String> {
+        let conn = self.lock();
+        match conn.query_row(
+            "SELECT status FROM deposits WHERE deposit_id = ?1",
+            params![deposit_id],
+            |row| row.get(0),
+        ) {
+            Ok(status) => Ok(Some(status)),
+            Err(SqliteError::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn pending_txs_until(&self, hash: &[u8; 32]) -> Result<Vec<[u8; 32]>, String> {
+        let Some((_, blocks)) = blocks_through(self, hash)? else {
+            return Ok(Vec::new());
+        };
+        let conn = self.lock();
+        let mut txs = Vec::new();
+        for block in blocks {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT tx_hash FROM deposits WHERE block_hash = ?1 AND status = 'pending'",
+                )
+                .map_err(|err| err.to_string())?;
+            let rows = stmt
+                .query_map(params![block.as_slice()], |row| row.get::<_, Vec<u8>>(0))
+                .map_err(|err| err.to_string())?;
+            for row in rows {
+                let bytes = row.map_err(|err| err.to_string())?;
+                let tx_hash: [u8; 32] = bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| StoreError::Hash.to_string())?;
+                if !txs.contains(&tx_hash) {
+                    txs.push(tx_hash);
+                }
+            }
+        }
+        Ok(txs)
+    }
+
+    fn record_error(&self, message: &str) -> Result<(), String> {
+        error!("{message}");
+        self.append_event(&error_body(message))
+            .map_err(|err| err.to_string())
+    }
 }
 
 impl Ledger for std::sync::Arc<Store> {
@@ -561,6 +840,10 @@ impl Ledger for std::sync::Arc<Store> {
 
     fn balance(&self, user_id: &str, asset: &str) -> Result<String, String> {
         Ledger::balance(self.as_ref(), user_id, asset)
+    }
+
+    fn pending(&self, user_id: &str, asset: &str) -> Result<String, String> {
+        Ledger::pending(self.as_ref(), user_id, asset)
     }
 
     fn accounts(&self) -> Result<Vec<(String, Address)>, String> {
@@ -575,6 +858,18 @@ impl Ledger for std::sync::Arc<Store> {
         Ledger::parent_hash(self.as_ref(), hash)
     }
 
+    fn block_number(&self, hash: &[u8; 32]) -> Result<Option<u64>, String> {
+        Ledger::block_number(self.as_ref(), hash)
+    }
+
+    fn min_block_number(&self) -> Result<Option<u64>, String> {
+        Ledger::min_block_number(self.as_ref())
+    }
+
+    fn unwind_to(&self, ancestor: &[u8; 32]) -> Result<(), String> {
+        Ledger::unwind_to(self.as_ref(), ancestor)
+    }
+
     fn deposit_count(&self) -> Result<u64, String> {
         Ledger::deposit_count(self.as_ref())
     }
@@ -582,6 +877,246 @@ impl Ledger for std::sync::Arc<Store> {
     fn scanned_txs(&self) -> Result<Vec<[u8; 32]>, String> {
         Ledger::scanned_txs(self.as_ref())
     }
+
+    fn finalize_to(&self, hash: &[u8; 32], receipts: &[ReceiptBlock]) -> Result<(), String> {
+        Ledger::finalize_to(self.as_ref(), hash, receipts)
+    }
+
+    fn finalized_cursor(&self) -> Result<Option<Tip>, String> {
+        Ledger::finalized_cursor(self.as_ref())
+    }
+
+    fn deposit_state(&self, deposit_id: &[u8]) -> Result<Option<String>, String> {
+        Ledger::deposit_state(self.as_ref(), deposit_id)
+    }
+
+    fn pending_txs_until(&self, hash: &[u8; 32]) -> Result<Vec<[u8; 32]>, String> {
+        Ledger::pending_txs_until(self.as_ref(), hash)
+    }
+
+    fn record_error(&self, message: &str) -> Result<(), String> {
+        Ledger::record_error(self.as_ref(), message)
+    }
+}
+
+fn read_amount(
+    store: &Store,
+    user_id: &str,
+    asset: &str,
+    column: &str,
+) -> Result<String, StoreError> {
+    let conn = store.lock();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {column} FROM balances WHERE user_id = ?1 AND asset = ?2"
+    ))?;
+    let mut rows = stmt.query(params![user_id, asset])?;
+    if let Some(row) = rows.next()? {
+        Ok(row.get(0)?)
+    } else {
+        Ok("0".to_string())
+    }
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, StoreError> {
+    let found: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |row| row.get(0),
+    )?;
+    Ok(found != 0)
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
+    if !table_exists(conn, table)? {
+        return Ok(false);
+    }
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn log_user(tx: &Transaction<'_>, user_id: &str) -> Result<Option<String>, StoreError> {
+    match tx.query_row(
+        "SELECT external_address, deposit_address FROM users WHERE id = ?1",
+        params![user_id],
+        |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+    ) {
+        Ok((external, deposit)) => Ok(Some(
+            external
+                .filter(|value| !value.is_empty())
+                .unwrap_or(deposit),
+        )),
+        Err(SqliteError::QueryReturnedNoRows) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn finalized_event(user: &str, asset: &str, amount: &str, deposit_id: &[u8]) -> String {
+    let token = if asset == "eth" { "ETH" } else { "TEST" };
+    format!(
+        r#"{{"kind":"finalized","user":"{user}","token":"{token}","deposit_id":"0x{}","amount":"{amount}"}}"#,
+        encode(deposit_id)
+    )
+}
+
+fn error_body(message: &str) -> String {
+    let message = message.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(r#"{{"kind":"error","message":"{message}"}}"#)
+}
+
+struct PendingDeposit {
+    deposit_id: Vec<u8>,
+    tx_hash: [u8; 32],
+    user_id: String,
+    asset: String,
+    amount: String,
+    block_hash: [u8; 32],
+    block_number: u64,
+}
+
+fn finalize_deposits(
+    store: &Store,
+    hash: &[u8; 32],
+    receipts: &[ReceiptBlock],
+) -> Result<(), StoreError> {
+    let Some((number, blocks)) = blocks_through(store, hash).map_err(StoreError::Deposit)? else {
+        return Ok(());
+    };
+    let conn = store.lock();
+    let tx = conn.unchecked_transaction()?;
+    let mut deposits = Vec::new();
+    for block in &blocks {
+        let mut stmt = tx.prepare(
+            "SELECT deposit_id, tx_hash, user_id, asset, amount, block_hash, block_number
+             FROM deposits WHERE block_hash = ?1 AND status = 'pending'",
+        )?;
+        let rows = stmt
+            .query_map(params![block.as_slice()], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Vec<u8>>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (deposit_id, tx_hash, user_id, asset, amount, block_hash, block_number) in rows {
+            deposits.push(PendingDeposit {
+                deposit_id,
+                tx_hash: tx_hash
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| StoreError::Hash)?,
+                user_id,
+                asset,
+                amount,
+                block_hash: block_hash
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| StoreError::Hash)?,
+                block_number: u64::try_from(block_number).map_err(|_| StoreError::BlockNumber)?,
+            });
+        }
+    }
+    let mut buckets: HashMap<(String, String), (String, String)> = HashMap::new();
+    let mut states = Vec::new();
+    let mut messages = Vec::new();
+    let mut finalized_logs = Vec::new();
+    for deposit in &deposits {
+        let matched = receipts.iter().any(|receipt| {
+            receipt.tx_hash == deposit.tx_hash
+                && receipt.block_hash == deposit.block_hash
+                && receipt.block_number == deposit.block_number
+        });
+        if !matched {
+            states.push((deposit.deposit_id.clone(), "block_mismatch"));
+            messages.push(format!(
+                "deposit block mismatch: 0x{}",
+                encode(deposit.deposit_id.as_slice())
+            ));
+            continue;
+        }
+        let key = (deposit.user_id.clone(), deposit.asset.clone());
+        if !buckets.contains_key(&key) {
+            let pending_amount = match tx.query_row(
+                "SELECT pending_amount FROM balances WHERE user_id = ?1 AND asset = ?2",
+                params![deposit.user_id, deposit.asset],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(amount) => amount,
+                Err(SqliteError::QueryReturnedNoRows) => "0".to_string(),
+                Err(err) => return Err(err.into()),
+            };
+            let amount = match tx.query_row(
+                "SELECT amount FROM balances WHERE user_id = ?1 AND asset = ?2",
+                params![deposit.user_id, deposit.asset],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(amount) => amount,
+                Err(SqliteError::QueryReturnedNoRows) => "0".to_string(),
+                Err(err) => return Err(err.into()),
+            };
+            buckets.insert(key.clone(), (pending_amount, amount));
+        }
+        let (pending_amount, amount) = buckets.get_mut(&key).expect("bucket");
+        let next = sub_amount(pending_amount, &deposit.amount).map_err(|_| StoreError::Negative)?;
+        let sum = add_amount(amount, &deposit.amount).map_err(|_| StoreError::Amount)?;
+        *pending_amount = next;
+        *amount = sum;
+        states.push((deposit.deposit_id.clone(), "finalized"));
+        finalized_logs.push((
+            deposit.user_id.clone(),
+            deposit.asset.clone(),
+            deposit.amount.clone(),
+            deposit.deposit_id.clone(),
+        ));
+    }
+    for (deposit_id, status) in &states {
+        tx.execute(
+            "UPDATE deposits SET status = ?1 WHERE deposit_id = ?2",
+            params![status, deposit_id],
+        )?;
+    }
+    for ((user_id, asset), (pending_amount, amount)) in &buckets {
+        tx.execute(
+            "INSERT INTO balances (user_id, asset, amount, pending_amount)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (user_id, asset) DO UPDATE SET
+                amount = excluded.amount,
+                pending_amount = excluded.pending_amount",
+            params![user_id, asset, amount, pending_amount],
+        )?;
+    }
+    for message in &messages {
+        error!("{message}");
+        insert_event(&tx, &error_body(message))?;
+    }
+    for (user_id, asset, amount, deposit_id) in &finalized_logs {
+        let Some(user) = log_user(&tx, user_id)? else {
+            continue;
+        };
+        insert_event(&tx, &finalized_event(&user, asset, amount, deposit_id))?;
+    }
+    let number = i64::try_from(number).map_err(|_| StoreError::BlockNumber)?;
+    tx.execute(
+        "INSERT INTO finalized_cursor (id, block_number, block_hash) VALUES (1, ?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET
+            block_number = excluded.block_number,
+            block_hash = excluded.block_hash",
+        params![number, hash.as_slice()],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn validate_amount(amount: &str) -> Result<(), StoreError> {

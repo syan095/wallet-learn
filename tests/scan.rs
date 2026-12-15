@@ -10,7 +10,7 @@ use alloy_primitives::{Address, U256};
 use wallet_learn::{
     chain::{Block, Chain, Tx},
     follow::catch_up,
-    ledger::BlockCommit,
+    ledger::{BlockCommit, Ledger, ReceiptBlock},
     store::Store,
 };
 
@@ -99,16 +99,29 @@ fn catch_up_starts_at_head_fills_gaps_and_leaves_a_higher_tip() {
     let store = Store::open(&path).unwrap();
     let mut chain = Chain::new(store, 31337, Address::ZERO);
 
-    catch_up(&mut chain, chain_block(5, &[10]), |_| panic!("no history")).unwrap();
+    catch_up(
+        &mut chain,
+        chain_block(5, &[10]),
+        64,
+        |_| panic!("no history"),
+        |_: [u8; 32]| panic!("header walk"),
+    )
+    .unwrap();
     let window = chain.ledger.scanned_txs().unwrap();
     assert_eq!(window, vec![hash(10)]);
     assert!(!window.contains(&hash(9)));
     assert_eq!(chain.ledger.tip().unwrap().unwrap().number, 5);
 
-    catch_up(&mut chain, chain_block(7, &[12]), |number| match number {
-        6 => Ok(chain_block(6, &[11])),
-        other => panic!("unexpected block {other}"),
-    })
+    catch_up(
+        &mut chain,
+        chain_block(7, &[12]),
+        64,
+        |number| match number {
+            6 => Ok(chain_block(6, &[11])),
+            other => panic!("unexpected block {other}"),
+        },
+        |_: [u8; 32]| panic!("header walk"),
+    )
     .unwrap();
     let window = chain.ledger.scanned_txs().unwrap();
     assert_eq!(window[0], hash(12));
@@ -116,24 +129,106 @@ fn catch_up_starts_at_head_fills_gaps_and_leaves_a_higher_tip() {
     assert_eq!(chain.ledger.tip().unwrap().unwrap().number, 7);
 
     let before = chain.ledger.scanned_txs().unwrap();
-    catch_up(&mut chain, chain_block(8, &[]), |_| {
-        panic!("empty head is enough")
-    })
+    catch_up(
+        &mut chain,
+        chain_block(8, &[]),
+        64,
+        |_| panic!("empty head is enough"),
+        |_: [u8; 32]| panic!("header walk"),
+    )
     .unwrap();
     assert_eq!(chain.ledger.scanned_txs().unwrap(), before);
     assert_eq!(chain.ledger.tip().unwrap().unwrap().number, 8);
 
-    commit(&chain.ledger, 9, hash(209), &[]);
     let before = chain.ledger.scanned_txs().unwrap();
-    catch_up(&mut chain, chain_block(7, &[1]), |_| {
-        panic!("do not walk back")
-    })
+    catch_up(
+        &mut chain,
+        chain_block(7, &[1]),
+        64,
+        |_| panic!("do not walk back"),
+        |_: [u8; 32]| panic!("header walk"),
+    )
     .unwrap();
-    assert_eq!(chain.ledger.tip().unwrap().unwrap().number, 9);
+    assert_eq!(chain.ledger.tip().unwrap().unwrap().number, 7);
     assert_eq!(chain.ledger.scanned_txs().unwrap(), before);
 
     drop(chain);
     let _ = fs::remove_file(format!("{}-wal", path.display()));
     let _ = fs::remove_file(format!("{}-shm", path.display()));
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn finality_waits_until_the_finalized_block_is_imported() {
+    let path = temp_db();
+    let user = Address::repeat_byte(1);
+    let store = Store::open(&path).unwrap();
+    store.insert_user("0", &user.to_string(), 0).unwrap();
+    let mut chain = Chain::new(store, 31337, Address::ZERO);
+    let first = Block {
+        number: 1,
+        hash: hash(1),
+        parent_hash: [0; 32],
+        transactions: vec![Tx {
+            hash: hash(10),
+            from: None,
+            succeeded: true,
+            to: Some(user),
+            value: U256::from(5u64),
+            logs: Vec::new(),
+        }],
+    };
+    catch_up(
+        &mut chain,
+        first.clone(),
+        64,
+        |_| panic!("no history"),
+        |_: [u8; 32]| panic!("header walk"),
+    )
+    .unwrap();
+    chain.ledger.finalize_to(&hash(9), &[]).unwrap();
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "5");
+    assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "0");
+    assert!(chain.ledger.finalized_cursor().unwrap().is_none());
+
+    let second = Block {
+        number: 2,
+        hash: hash(2),
+        parent_hash: first.hash,
+        transactions: vec![Tx {
+            hash: hash(11),
+            from: None,
+            succeeded: true,
+            to: Some(user),
+            value: U256::from(7u64),
+            logs: Vec::new(),
+        }],
+    };
+    catch_up(
+        &mut chain,
+        second,
+        64,
+        |_| panic!("no history"),
+        |_: [u8; 32]| panic!("header walk"),
+    )
+    .unwrap();
+    chain
+        .ledger
+        .finalize_to(
+            &first.hash,
+            &[ReceiptBlock {
+                tx_hash: hash(10),
+                block_hash: first.hash,
+                block_number: 1,
+            }],
+        )
+        .unwrap();
+    assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "5");
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "7");
+    assert_eq!(
+        chain.ledger.finalized_cursor().unwrap().unwrap().hash,
+        first.hash
+    );
+    drop(chain);
     let _ = fs::remove_file(path);
 }

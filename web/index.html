@@ -17,54 +17,66 @@
     .account-row { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
     .account-row p { margin: 0; min-width: 0; }
     #deposit-form { margin-top: 12px; }
-    #feed { max-height: 16em; overflow: auto; margin: 0; }
+    #feed { height: 16em; overflow: auto; margin: 0; list-style: none; padding-left: 0; }
+    .stack { display: flex; flex-direction: column; gap: 24px; min-width: 0; }
+    #relayer { height: 8em; overflow: auto; }
+    #relayer p { margin: 0 0 8px; }
+    #relayer ol { margin: 0; }
+    #users table + table { margin-top: 16px; }
   </style>
 </head>
 <body>
 <main>
-  <section id="account-panel">
-    <div class="account-row">
-      <label>账户 <select id="account"></select></label>
-      <button id="register" type="button" hidden>Register</button>
-      <p id="deposit-line"></p>
-    </div>
-    <table>
-      <thead><tr><th></th><th>ETH</th><th>TEST</th></tr></thead>
-      <tbody>
-        <tr><th>Ledger</th><td id="ledger-eth"></td><td id="ledger-test"></td></tr>
-        <tr><th>Anvil</th><td id="anvil-eth"></td><td id="anvil-test"></td></tr>
-      </tbody>
-    </table>
-    <div id="deposit-form" hidden>
-      <select id="token">
-        <option value="ETH">ETH</option>
-        <option value="TEST">TEST</option>
-      </select>
-      <input id="amount" inputmode="decimal" placeholder="amount">
-      <button id="deposit" type="button">Deposit</button>
-      <p id="deposit-error" class="error"></p>
-    </div>
-  </section>
-  <section id="log">
-    <h1>用户信息日志</h1>
-    <ol id="feed"></ol>
-  </section>
-  <section id="users">
-    <h1>User Balances</h1>
-    <p id="relayer-idle" class="muted">尚未扫块</p>
-    <p id="relayer-head"></p>
-    <ol id="relayer-txs"></ol>
-    <table>
-      <thead><tr><th>Deposit address</th><th>ETH</th><th>TEST</th></tr></thead>
-      <tbody id="user-rows"></tbody>
-    </table>
-  </section>
-  <section id="anvil">
-    <h1>Anvil Chain</h1>
-    <p id="anvil-error" class="error"></p>
-    <p id="anvil-head"></p>
-    <ol id="anvil-txs"></ol>
-  </section>
+  <div class="stack">
+    <section id="account-panel">
+      <div class="account-row">
+        <label>账户 <select id="account"></select></label>
+        <button id="register" type="button" hidden>Register</button>
+        <p id="deposit-line"></p>
+      </div>
+      <div id="deposit-form" hidden>
+        <select id="token">
+          <option value="ETH">ETH</option>
+          <option value="TEST">TEST</option>
+        </select>
+        <input id="amount" inputmode="decimal" placeholder="amount">
+        <button id="deposit" type="button">Deposit</button>
+        <p id="deposit-error" class="error"></p>
+      </div>
+    </section>
+    <section id="users">
+      <h1>Ledger balance</h1>
+      <table>
+        <thead><tr><th></th><th>ETH</th><th>TEST</th></tr></thead>
+        <tbody>
+          <tr><th>Ledger</th><td id="ledger-eth"></td><td id="ledger-test"></td></tr>
+          <tr><th>Pending</th><td id="pending-eth"></td><td id="pending-test"></td></tr>
+          <tr><th>Anvil</th><td id="anvil-eth"></td><td id="anvil-test"></td></tr>
+        </tbody>
+      </table>
+      <table>
+        <thead><tr><th>Deposit address</th><th>ETH</th><th>TEST</th></tr></thead>
+        <tbody id="user-rows"></tbody>
+      </table>
+    </section>
+    <section id="log">
+      <h1>用户信息日志</h1>
+      <ul id="feed"></ul>
+    </section>
+  </div>
+  <div class="stack">
+    <section id="anvil">
+      <h1>Anvil Chain</h1>
+      <p id="anvil-error" class="error"></p>
+      <p id="anvil-head"></p>
+      <ol id="anvil-txs"></ol>
+    </section>
+    <section id="relayer">
+      <p id="relayer-idle" class="muted">尚未扫块</p>
+      <p id="relayer-head"></p>
+      <ol id="relayer-txs"></ol>
+    </section>
+  </div>
 </main>
 <script>
 let testDecimals = null;
@@ -108,6 +120,9 @@ function prefix(user) {
   return user.slice(0, 7) + "...";
 }
 function eventLine(event) {
+  if (event.kind === "error") {
+    return event.message || "error";
+  }
   const head = prefix(event.user);
   const token = event.token;
   const scale = token === "ETH" ? 18 : testDecimals;
@@ -123,6 +138,9 @@ function eventLine(event) {
   if (event.kind === "succeeded") {
     return head + " deposit succeeded: depositId: " + event.deposit_id + ", token: " + token + ", amount: " + showAmount(event.amount, scale);
   }
+  if (event.kind === "finalized") {
+    return "deposit finalized: depositId: " + event.deposit_id + ", user: " + head + ", asset: " + token + ", amount: " + showAmount(event.amount, scale);
+  }
   return head + " account credited: token: " + token + ", amount: " + showAmount(event.amount, scale);
 }
 function renderFeed(events) {
@@ -130,6 +148,7 @@ function renderFeed(events) {
   list.replaceChildren();
   for (const event of events || []) {
     const item = document.createElement("li");
+    if (event.kind === "error") item.className = "error";
     item.textContent = eventLine(event);
     list.append(item);
   }
@@ -157,6 +176,8 @@ async function loadAccount() {
   anvilTestRaw = data.anvil_test || "0";
   document.getElementById("ledger-eth").textContent = showAmount(data.ledger_eth, 18);
   document.getElementById("ledger-test").textContent = showAmount(data.ledger_test, testDecimals);
+  document.getElementById("pending-eth").textContent = showAmount(data.pending_eth, 18);
+  document.getElementById("pending-test").textContent = showAmount(data.pending_test, testDecimals);
   document.getElementById("anvil-eth").textContent = showAmount(data.anvil_eth, 18);
   document.getElementById("anvil-test").textContent = showAmount(data.anvil_test, testDecimals);
   const line = document.getElementById("deposit-line");
@@ -222,7 +243,7 @@ async function pull() {
   for (const user of data.users) {
     const tr = document.createElement("tr");
     for (const text of [
-      user.deposit_address,
+      prefix(user.deposit_address),
       showAmount(user.eth, 18),
       showAmount(user.test, testDecimals),
     ]) {
@@ -244,6 +265,7 @@ async function pull() {
     anvilHead.textContent = "block " + data.anvil.block_number + "  " + data.anvil.block_hash;
     fill(anvilTxs, data.anvil.transactions);
   }
+  if (selected) await loadAccount();
 }
 function fill(list, hashes) {
   list.replaceChildren();

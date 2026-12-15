@@ -189,7 +189,7 @@ fn registered_users_and_relayer_come_from_the_ledger() {
     assert_eq!(body["relayer"]["transactions"].as_array().unwrap().len(), 0);
 
     let page = http_get(addr, "/");
-    assert!(page.contains("User Balances"));
+    assert!(page.contains("Ledger balance"));
     assert!(page.contains("Anvil Chain"));
     assert!(page.contains("setInterval(pull, 1000)"));
     assert!(page.contains("尚未扫块"));

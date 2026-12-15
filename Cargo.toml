@@ -32,6 +32,14 @@ ureq = "3.6.0"
 name = "deposit"
 path = "tests/scenarios/deposit.rs"
 
+[[test]]
+name = "reorg"
+path = "tests/scenarios/reorg.rs"
+
+[[test]]
+name = "finalize"
+path = "tests/scenarios/finalize.rs"
+
 [dev-dependencies]
 alloy-primitives = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }

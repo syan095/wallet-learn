@@ -77,7 +77,8 @@ contract DeployScript is Script {
             "gas_station = \"",
             vm.toString(GAS_STATION),
             "\"\n",
-            "database_path = \"data/wallet.db\"\n"
+            "database_path = \"data/wallet.db\"\n",
+            "max_rewind_depth = 64\n"
         );
         vm.writeFile("config/devnet.toml", toml);
         console.log("vault", VAULT_ADDRESS);

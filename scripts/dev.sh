@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start or stop Anvil, wallet watch, and the status page together.
+# Start, stop, or restart Anvil, wallet watch, and the status page together.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -123,11 +123,32 @@ stop_all() {
   echo "已停止 anvil、wallet、ui"
 }
 
+restart_relayer() {
+  stop_port 4174 INT
+  wait_port_down 4174 || stop_port 4174 KILL
+  cd "${ROOT}"
+  mkdir -p "${ROOT}/data"
+  cargo build --bin wallet
+  local bin="${ROOT}/target/debug/wallet"
+  spawn_detached "${ROOT}/data/watch.out" "${bin}" watch --config "${CONFIG}" >/dev/null
+  if ! wait_port 4174; then
+    echo "wallet did not listen on 4174; see ${ROOT}/data/relayer.log" >&2
+    exit 1
+  fi
+  echo "已重启 wallet，anvil 未停"
+  echo "wallet  ${WALLET_URL}"
+}
+
 case "${1:-}" in
   --start) start_all ;;
   --stop) stop_all ;;
+  --restart)
+    stop_all
+    start_all
+    ;;
+  --restart-relayer) restart_relayer ;;
   *)
-    echo "usage: ./scripts/dev.sh --start | --stop" >&2
+    echo "usage: ./scripts/dev.sh --start | --stop | --restart | --restart-relayer" >&2
     exit 1
     ;;
 esac

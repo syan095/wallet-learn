@@ -2,7 +2,7 @@ use alloy_primitives::{Address, U256, keccak256};
 
 use wallet_learn::{
     chain::{Block, Chain, Log, Tx},
-    ledger::{Ledger, MemoryLedger},
+    ledger::{Ledger, MemoryLedger, ReceiptBlock},
 };
 
 fn hash(byte: u8) -> [u8; 32] {
@@ -34,6 +34,20 @@ fn block(number: u64, parent: [u8; 32], txs: Vec<Tx>) -> Block {
     }
 }
 
+fn finalize_tip(chain: &mut Chain<MemoryLedger>, tip: &Block, blocks: &[&Block]) {
+    let mut receipts = Vec::new();
+    for block in blocks {
+        for tx in &block.transactions {
+            receipts.push(ReceiptBlock {
+                tx_hash: tx.hash,
+                block_hash: block.hash,
+                block_number: block.number,
+            });
+        }
+    }
+    chain.ledger.finalize_to(&tip.hash, &receipts).unwrap();
+}
+
 fn eth_tx(byte: u8, to: Option<Address>, value: u64, succeeded: bool) -> Tx {
     Tx {
         hash: hash(byte),
@@ -61,9 +75,8 @@ fn import_credits_only_direct_ether_and_the_test_token() {
     let mut ignored = eth_tx(2, Some(stranger), 4, true);
     ignored.logs.push(token_log(0, other, user, 7));
     ignored.logs.push(token_log(1, token, user, 0));
-    chain
-        .import_block(&block(2, failed.hash, vec![ignored]))
-        .unwrap();
+    let ignored_block = block(2, failed.hash, vec![ignored]);
+    chain.import_block(&ignored_block).unwrap();
     assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "0");
     assert_eq!(chain.ledger.balance("0", &token.to_string()).unwrap(), "0");
 
@@ -72,8 +85,19 @@ fn import_credits_only_direct_ether_and_the_test_token() {
     paid.logs.push(token_log(1, token, user, 2));
     let paid_block = block(3, hash(2), vec![paid]);
     chain.import_block(&paid_block).unwrap();
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "5");
+    assert_eq!(chain.ledger.pending("0", &token.to_string()).unwrap(), "9");
+    assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "0");
+    assert_eq!(chain.ledger.balance("0", &token.to_string()).unwrap(), "0");
+    finalize_tip(
+        &mut chain,
+        &paid_block,
+        &[&failed, &ignored_block, &paid_block],
+    );
     assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "5");
     assert_eq!(chain.ledger.balance("0", &token.to_string()).unwrap(), "9");
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "0");
+    assert_eq!(chain.ledger.pending("0", &token.to_string()).unwrap(), "0");
     assert!(
         chain
             .ledger
@@ -115,8 +139,15 @@ fn consecutive_blocks_credit_several_accounts() {
     );
     chain.import_block(&one).unwrap();
     chain.import_block(&two).unwrap();
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "7");
+    assert_eq!(chain.ledger.pending("1", "eth").unwrap(), "3");
+    assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "0");
+    assert_eq!(chain.ledger.balance("1", "eth").unwrap(), "0");
+    finalize_tip(&mut chain, &two, &[&one, &two]);
     assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "7");
     assert_eq!(chain.ledger.balance("1", "eth").unwrap(), "3");
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "0");
+    assert_eq!(chain.ledger.pending("1", "eth").unwrap(), "0");
     assert_eq!(chain.ledger.deposit_count().unwrap(), 3);
     assert_eq!(
         chain.ledger.scanned_txs().unwrap(),
@@ -137,7 +168,11 @@ fn one_block_credits_the_same_account_more_than_once() {
         ],
     );
     chain.import_block(&paid).unwrap();
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "12");
+    assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "0");
+    finalize_tip(&mut chain, &paid, &[&paid]);
     assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "12");
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "0");
     assert_eq!(chain.ledger.deposit_count().unwrap(), 2);
     assert_eq!(
         chain.ledger.scanned_txs().unwrap(),
@@ -159,7 +194,19 @@ fn one_block_records_a_repeated_transaction_once() {
             ],
         ))
         .unwrap();
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "5");
+    assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "0");
+    let paid = block(
+        1,
+        hash(0),
+        vec![
+            eth_tx(10, Some(user), 5, true),
+            eth_tx(10, Some(user), 5, true),
+        ],
+    );
+    finalize_tip(&mut chain, &paid, &[&paid]);
     assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "5");
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "0");
     assert_eq!(chain.ledger.deposit_count().unwrap(), 1);
     assert_eq!(
         chain.ledger.scanned_txs().unwrap(),
@@ -175,7 +222,11 @@ fn two_blocks_credit_the_same_transaction_hash_separately() {
     let second = block(2, first.hash, vec![eth_tx(10, Some(user), 5, true)]);
     chain.import_block(&first).unwrap();
     chain.import_block(&second).unwrap();
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "10");
+    assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "0");
+    finalize_tip(&mut chain, &second, &[&first, &second]);
     assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "10");
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "0");
     assert_eq!(chain.ledger.deposit_count().unwrap(), 2);
     assert_eq!(
         chain.ledger.scanned_txs().unwrap(),

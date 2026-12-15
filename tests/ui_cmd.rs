@@ -36,6 +36,7 @@ external_accounts = [
 ]
 gas_station = "0xB8881Ac12d9791B9721b7BD9376E54bF67c4C3d3"
 database_path = "{}"
+max_rewind_depth = 64
 "#,
             db.display()
         ),
@@ -97,7 +98,7 @@ fn ui_command_prints_the_loopback_url_and_serves_the_page() {
     .unwrap();
     let mut page = String::new();
     let _ = stream.read_to_string(&mut page);
-    assert!(page.contains("User Balances"));
+    assert!(page.contains("Ledger balance"));
     assert!(page.contains("Anvil Chain"));
     thread::sleep(Duration::from_millis(300));
     let store = Store::open(&db).unwrap();

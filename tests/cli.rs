@@ -31,6 +31,7 @@ external_accounts = [
 ]
 gas_station = "0xB8881Ac12d9791B9721b7BD9376E54bF67c4C3d3"
 database_path = "{}"
+max_rewind_depth = 64
 "#,
             db.display()
         ),

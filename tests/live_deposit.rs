@@ -101,6 +101,7 @@ external_accounts = [
 ]
 gas_station = "0xB8881Ac12d9791B9721b7BD9376E54bF67c4C3d3"
 database_path = "{}"
+max_rewind_depth = 64
 "#,
             db.display()
         ),
@@ -157,7 +158,7 @@ database_path = "{}"
     for _ in 0..20 {
         thread::sleep(Duration::from_millis(200));
         let store = Store::open(&db).unwrap();
-        if store.balance("0", "eth").unwrap() == "5" {
+        if store.pending("0", "eth").unwrap() == "5" {
             let head = Command::new("curl")
                 .args([
                     "--max-time",

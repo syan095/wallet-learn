@@ -65,7 +65,7 @@ pub fn snapshot(store: &Store, rpc_url: &str, token_asset: &str) -> Result<Value
     let anvil = anvil_json(rpc_url);
     let decimals = token_decimals(&rpc::agent(), rpc_url, token_asset).ok();
     let events = store
-        .newest_events(10)
+        .newest_events(1000)
         .map_err(|err| err.to_string())?
         .into_iter()
         .rev()
@@ -195,6 +195,17 @@ fn account_json(page: &Page, url: &str) -> Result<Value, String> {
             .unwrap_or_else(|_| "0".into()),
         None => "0".into(),
     };
+    let pending_eth = match &user_id {
+        Some(id) => page.store.pending(id, "eth").unwrap_or_else(|_| "0".into()),
+        None => "0".into(),
+    };
+    let pending_test = match &user_id {
+        Some(id) => page
+            .store
+            .pending(id, &page.token_asset)
+            .unwrap_or_else(|_| "0".into()),
+        None => "0".into(),
+    };
     let agent = rpc::agent();
     let anvil_eth = rpc::eth_balance(&agent, &page.rpc_url, &account).ok();
     let anvil_test = rpc::token_balance(&agent, &page.rpc_url, &page.token_asset, &account).ok();
@@ -204,6 +215,8 @@ fn account_json(page: &Page, url: &str) -> Result<Value, String> {
         "deposit_address": deposit_address,
         "ledger_eth": ledger_eth,
         "ledger_test": ledger_test,
+        "pending_eth": pending_eth,
+        "pending_test": pending_test,
         "anvil_eth": anvil_eth,
         "anvil_test": anvil_test,
         "test_decimals": decimals,

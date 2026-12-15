@@ -154,13 +154,22 @@ fn watch(config_path: &str) -> Result<(), String> {
                 continue;
             }
         }
-        if let Err(err) = catch_up_rpc(&mut chain, &config.rpc_url) {
+        if let Err(err) = catch_up_rpc(&mut chain, &config.rpc_url, config.max_rewind_depth) {
+            if err.is_fatal() {
+                error!("{err}");
+                return Err(err.to_string());
+            }
             error!("{err}");
             thread::sleep(Duration::from_millis(300));
             continue;
         }
         let ws = rpc::ws_url(&config.rpc_url)?;
-        if let Err(err) = subscribe_once(&mut chain, &config.rpc_url, &ws) {
+        if let Err(err) = subscribe_once(&mut chain, &config.rpc_url, &ws, config.max_rewind_depth)
+        {
+            if err.is_fatal() {
+                error!("{err}");
+                return Err(err.to_string());
+            }
             error!("{err}");
             thread::sleep(Duration::from_millis(300));
         }

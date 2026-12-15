@@ -83,7 +83,7 @@
 
 ### Requirement: The follower submits blocks in tip order
 
-钱包服务 SHALL 订阅新块，把拉到的块交给上述导入，且 SHALL NOT 在导入之外另写余额。账本没有尖端时，SHALL 只提交当前链头这一块。尖端低于链头时，SHALL 按顺序提交中间缺少的块，再提交链头。尖端高于链头时 SHALL NOT 改账本。页面 SHALL NOT 执行这次导入。钱包一侧的展示只读数据库。
+钱包服务 SHALL 订阅新块，把拉到的块交给上述导入。同一轮的导入完成之后，若本轮取得的 finalized 区块已经按该哈希入库，服务 SHALL 沿已保存规范链从游标逐块走到该块，并把这些块上的 pending 金额转入可用余额。该区块尚未入库时 SHALL NOT 划转。除此之外 SHALL NOT 另写余额。账本没有尖端时，SHALL 只提交当前链头这一块。尖端低于链头时，SHALL 按顺序提交中间缺少的块，再提交链头。尖端高于链头时 SHALL NOT 改账本。页面 SHALL NOT 执行这次导入或划转。钱包一侧的展示只读数据库。
 
 #### Scenario: An empty ledger takes the current head only
 
@@ -94,3 +94,13 @@
 
 - **WHEN** 尖端停在块高 N，链头是 N+2
 - **THEN** 先导入 N+1，再导入 N+2，尖端变为 N+2
+
+#### Scenario: Finality walks after the gap is imported
+
+- **WHEN** 尖端停在块高 N，链头高于 N+2，本轮取得的 finalized 块是 N+1，且该块随本轮导入后的哈希与取得的哈希一致
+- **THEN** 先导入中间缺少的块，再把游标走到 N+1；N+1 上的入账变为 finalized，更高块上的入账仍是 pending
+
+#### Scenario: Finality waits until its block is imported
+
+- **WHEN** 本轮导入的块都低于取得的 finalized 块高，该 finalized 块本轮没有入库
+- **THEN** 新入账保持 pending，游标不前进

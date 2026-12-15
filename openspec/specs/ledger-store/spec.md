@@ -8,12 +8,12 @@
 
 ### Requirement: Store creates the ledger schema
 
-数据库打开时 SHALL 创建余额、用户、充值、规范链区块、扫块尖端和账户 nonce 这些表。充值表 SHALL 以 `deposit_id` 为主键，并保存 `chain_id`、`block_hash`、`tx_hash`、`log_index`，且这四列唯一。规范链区块表 SHALL 保存 `hash`、`number`、`parent_hash`。刚打开且尚未注册或导入时，除余额表外 SHALL 没有业务行。注册或导入区块之后，用户、充值、规范链区块和扫块尖端 SHALL 可以有对应的行。
+数据库打开时 SHALL 创建余额、用户、充值、规范链区块、扫块尖端和账户 nonce 这些表。充值表 SHALL 以 `deposit_id` 为主键，并保存 `chain_id`、`block_hash`、`tx_hash`、`log_index` 和入账状态，且前四列唯一。入账状态 SHALL 为 `pending`、`finalized` 或 `block_mismatch`。余额表 SHALL 保存 `amount` 和 `pending_amount`。规范链区块表 SHALL 保存 `hash`、`number`、`parent_hash`。账本 SHALL 能保存最多一个 finalized 游标，含块高和哈希。刚打开且尚未注册或导入时，除余额表外 SHALL 没有业务行。注册或导入区块之后，用户、充值、规范链区块和扫块尖端 SHALL 可以有对应的行。
 
 #### Scenario: Empty database becomes a ledger
 
 - **WHEN** 进程第一次打开一个新的数据库文件
-- **THEN** 上述表都存在，充值表含上述列和唯一约束，且除余额表以外没有业务数据
+- **THEN** 上述表都存在，充值表含上述列、状态和唯一约束，余额表含 `amount` 和 `pending_amount`，且除余额表以外没有业务数据
 
 #### Scenario: Import is allowed to fill chain tables
 
@@ -91,11 +91,25 @@
 - **WHEN** 打开一个已有账本，其中的用户表还没有外部地址列，然后为外部地址 A 注册
 - **THEN** 按 A 能读回新的充值地址
 
-### Requirement: Deposit message log keeps order
+### Requirement: Deposit message log keeps the newest thousand
 
-数据库 SHALL 按追加顺序保存充值消息。钱包进程 SHALL 写入这些消息。状态页进程 SHALL 只读取。重新打开数据库后，已写入的消息 SHALL 仍在，且最新的 10 条 SHALL 可读。
+数据库 SHALL 按追加顺序保存充值消息。钱包进程 SHALL 写入这些消息。状态页进程 SHALL 只读取。重新打开数据库后，已写入的消息 SHALL 仍在，且最新的 1000 条 SHALL 可读。超过 1000 条时 SHALL 丢掉最旧的。
 
-#### Scenario: The newest ten survive a reopen
+#### Scenario: The newest thousand survive a reopen
 
-- **WHEN** 按顺序写入 12 条消息后重新打开数据库
-- **THEN** 最新的 10 条仍可按写入顺序读出，最后写入的那条是最新的一条
+- **WHEN** 按顺序写入 1002 条消息后重新打开数据库
+- **THEN** 最新的 1000 条仍可按写入顺序读出，最后写入的那条是最新的一条
+
+### Requirement: An existing ledger gains finality columns
+
+打开一个还没有 `pending_amount`、入账状态或 finalized 游标的账本时，SHALL 补上这些字段。当时已有的入账状态 SHALL 为 `finalized`。已有余额的 `pending_amount` SHALL 为 0，`amount` SHALL 保持原值。当时已有尖端时，游标 SHALL 等于该尖端。没有尖端时 SHALL 不写入游标。
+
+#### Scenario: Stored deposits stay finalized
+
+- **WHEN** 打开一个已有入账和尖端、但还没有入账状态的账本
+- **THEN** 这些入账的状态为 `finalized`，`amount` 仍是打开前的数值，`pending_amount` 为 0，游标等于当时的尖端
+
+#### Scenario: An empty chain gets no cursor
+
+- **WHEN** 打开一个还没有这些字段、也没有尖端的账本
+- **THEN** 字段已经补上，且没有 finalized 游标

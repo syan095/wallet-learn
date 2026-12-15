@@ -5,9 +5,10 @@ use tracing::info;
 
 use crate::{
     deposit_id::{ETH_LOG_INDEX, deposit_id},
-    ledger::{BlockCommit, Credit, Ledger},
+    ledger::{BlockCommit, Credit, Ledger, NEGATIVE_UNWIND},
 };
 
+#[derive(Clone)]
 pub struct Block {
     pub number: u64,
     pub hash: [u8; 32],
@@ -15,6 +16,7 @@ pub struct Block {
     pub transactions: Vec<Tx>,
 }
 
+#[derive(Clone)]
 pub struct Tx {
     pub hash: [u8; 32],
     pub from: Option<Address>,
@@ -24,6 +26,7 @@ pub struct Tx {
     pub logs: Vec<Log>,
 }
 
+#[derive(Clone)]
 pub struct Log {
     pub index: i64,
     pub address: Address,
@@ -40,7 +43,7 @@ pub struct Chain<S> {
 #[derive(Debug)]
 pub enum ChainError {
     Disconnected,
-    UnwindUnavailable,
+    Negative,
     Ledger(String),
 }
 
@@ -48,7 +51,7 @@ impl Display for ChainError {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
             Self::Disconnected => write!(f, "block does not extend the tip"),
-            Self::UnwindUnavailable => write!(f, "unwind is not implemented"),
+            Self::Negative => write!(f, "{NEGATIVE_UNWIND}"),
             Self::Ledger(err) => write!(f, "{err}"),
         }
     }
@@ -103,8 +106,12 @@ impl<S: Ledger> Chain<S> {
         Ok(())
     }
 
-    pub fn unwind(&mut self, _to: &[u8; 32]) -> Result<(), ChainError> {
-        Err(ChainError::UnwindUnavailable)
+    pub fn unwind(&mut self, to: &[u8; 32]) -> Result<(), ChainError> {
+        match self.ledger.unwind_to(to) {
+            Ok(()) => Ok(()),
+            Err(err) if err == NEGATIVE_UNWIND => Err(ChainError::Negative),
+            Err(err) => Err(ChainError::Ledger(err)),
+        }
     }
 }
 

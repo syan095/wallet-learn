@@ -138,6 +138,7 @@ fn new_head_appends_transactions_newest_last_in_the_block() {
         &mut chain,
         &format!("http://127.0.0.1:{rpc_port}"),
         &format!("ws://127.0.0.1:{ws_port}"),
+        64,
     )
     .unwrap();
 

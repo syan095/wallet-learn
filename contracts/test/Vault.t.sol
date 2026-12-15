@@ -7,6 +7,7 @@ import {Vault} from "../src/Vault.sol";
 
 contract VaultTest is Test {
     event Transfer(address indexed from, address indexed to, uint256 value);
+    event Withdrawn(address indexed to, address indexed token, uint256 amount);
 
     Vault internal vault;
     TestToken internal token;
@@ -36,6 +37,8 @@ contract VaultTest is Test {
         uint256 recipientBefore = recipient.balance;
 
         vm.prank(owner);
+        vm.expectEmit(true, true, false, true, address(vault));
+        emit Withdrawn(recipient, address(0), 1 ether);
         vault.withdrawEth(recipient, 1 ether);
 
         assertEq(recipient.balance, recipientBefore + 1 ether);
@@ -53,6 +56,8 @@ contract VaultTest is Test {
 
     function test_ownerWithdrawsToken() public {
         vm.prank(owner);
+        vm.expectEmit(true, true, false, true, address(vault));
+        emit Withdrawn(recipient, address(token), 25 ether);
         vault.withdrawErc20(address(token), recipient, 25 ether);
 
         assertEq(token.balanceOf(recipient), 25 ether);
@@ -75,6 +80,25 @@ contract VaultTest is Test {
         token.transfer(address(vault), 4 ether);
         assertEq(address(vault).balance, 13 ether);
         assertEq(token.balanceOf(address(vault)), 1_004 ether);
+    }
+
+    function test_insufficientEthRevertsWithoutEvent() public {
+        uint256 vaultBefore = address(vault).balance;
+        uint256 recipientBefore = recipient.balance;
+        vm.prank(owner);
+        vm.expectRevert(Vault.TransferFailed.selector);
+        vault.withdrawEth(recipient, vaultBefore + 1);
+        assertEq(address(vault).balance, vaultBefore);
+        assertEq(recipient.balance, recipientBefore);
+    }
+
+    function test_insufficientTokenRevertsWithoutEvent() public {
+        uint256 vaultBefore = token.balanceOf(address(vault));
+        vm.prank(owner);
+        vm.expectRevert(Vault.TransferFailed.selector);
+        vault.withdrawErc20(address(token), recipient, vaultBefore + 1);
+        assertEq(token.balanceOf(address(vault)), vaultBefore);
+        assertEq(token.balanceOf(recipient), 0);
     }
 
     function test_noCallCanChangeOwner() public {

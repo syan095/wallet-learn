@@ -11,7 +11,7 @@ pub trait Signer {
 /// Dev implementation. The key is the fixed vault account in docs/devnet-accounts.md.
 /// This phase signs only for the vault owner. Deposit HD keys are a later change.
 pub struct DevSigner {
-    inner: PrivateKeySigner,
+    pub(crate) inner: PrivateKeySigner,
 }
 
 impl DevSigner {

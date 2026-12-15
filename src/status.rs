@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 use crate::{
+    ledger::Ledger,
     rpc::{self, anvil_panel, format_hash, token_decimals},
     store::Store,
 };
@@ -127,7 +128,9 @@ fn route(
     request: &mut tiny_http::Request,
 ) -> Response<Cursor<Vec<u8>>> {
     let path = url.split('?').next().unwrap_or(url);
-    if method == &Method::Post && (path == "/api/register" || path == "/api/deposit") {
+    if method == &Method::Post
+        && (path == "/api/register" || path == "/api/deposit" || path == "/api/withdraw")
+    {
         return proxy(page, path, request);
     }
     if method != &Method::Get {
@@ -206,6 +209,20 @@ fn account_json(page: &Page, url: &str) -> Result<Value, String> {
             .unwrap_or_else(|_| "0".into()),
         None => "0".into(),
     };
+    let pending_withdraw_eth = match &user_id {
+        Some(id) => page
+            .store
+            .pending_withdraw(id, "eth")
+            .unwrap_or_else(|_| "0".into()),
+        None => "0".into(),
+    };
+    let pending_withdraw_test = match &user_id {
+        Some(id) => page
+            .store
+            .pending_withdraw(id, &page.token_asset)
+            .unwrap_or_else(|_| "0".into()),
+        None => "0".into(),
+    };
     let agent = rpc::agent();
     let anvil_eth = rpc::eth_balance(&agent, &page.rpc_url, &account).ok();
     let anvil_test = rpc::token_balance(&agent, &page.rpc_url, &page.token_asset, &account).ok();
@@ -217,6 +234,8 @@ fn account_json(page: &Page, url: &str) -> Result<Value, String> {
         "ledger_test": ledger_test,
         "pending_eth": pending_eth,
         "pending_test": pending_test,
+        "pending_withdraw_eth": pending_withdraw_eth,
+        "pending_withdraw_test": pending_withdraw_test,
         "anvil_eth": anvil_eth,
         "anvil_test": anvil_test,
         "test_decimals": decimals,

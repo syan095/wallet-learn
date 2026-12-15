@@ -5,7 +5,7 @@ use tracing::info;
 
 use crate::{
     deposit_id::{ETH_LOG_INDEX, deposit_id},
-    ledger::{BlockCommit, Credit, Ledger, NEGATIVE_UNWIND},
+    ledger::{BlockCommit, Credit, IncludedTx, Ledger, NEGATIVE_UNWIND},
 };
 
 #[derive(Clone)]
@@ -82,7 +82,16 @@ impl<S: Ledger> Chain<S> {
             number: block.number,
             hash: block.hash,
             parent_hash: block.parent_hash,
+            chain_id: self.chain_id,
             tx_hashes: block.transactions.iter().map(|tx| tx.hash).collect(),
+            included: block
+                .transactions
+                .iter()
+                .map(|tx| IncludedTx {
+                    hash: tx.hash,
+                    succeeded: tx.succeeded,
+                })
+                .collect(),
             credits,
         };
         self.ledger

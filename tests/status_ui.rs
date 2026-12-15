@@ -37,6 +37,8 @@ fn commit(store: &Store, number: u64, hash: [u8; 32], txs: &[[u8; 32]]) {
             parent_hash: [0; 32],
             tx_hashes: txs.to_vec(),
             credits: vec![],
+            chain_id: 1,
+            included: vec![],
         })
         .unwrap();
 }

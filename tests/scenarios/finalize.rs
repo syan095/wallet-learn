@@ -48,6 +48,7 @@ fn receipt(tx: &Tx, block: &Block) -> ReceiptBlock {
         tx_hash: tx.hash,
         block_hash: block.hash,
         block_number: block.number,
+        succeeded: tx.succeeded,
     }
 }
 
@@ -79,6 +80,7 @@ fn a_mismatched_receipt_keeps_the_amount_and_finalizes_the_sibling() {
         tx_hash: bad.hash,
         block_hash: hash_number(99),
         block_number: 99,
+        succeeded: true,
     };
     chain
         .ledger
@@ -199,6 +201,7 @@ fn a_deposit_stays_pending_until_the_finalized_block_is_stored() {
                 tx_hash: hash_number(1800),
                 block_hash: hash_number(800),
                 block_number: 800,
+                succeeded: true,
             }],
         )
         .unwrap();

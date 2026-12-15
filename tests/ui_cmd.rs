@@ -59,6 +59,8 @@ fn ui_command_prints_the_loopback_url_and_serves_the_page() {
             parent_hash: [0; 32],
             tx_hashes: vec![],
             credits: vec![],
+            chain_id: 1,
+            included: vec![],
         })
         .unwrap();
     let scanned = store.scanned_txs().unwrap();
@@ -72,6 +74,8 @@ fn ui_command_prints_the_loopback_url_and_serves_the_page() {
                 parent_hash: [0; 32],
                 tx_hashes: vec![],
                 credits: vec![],
+                chain_id: 1,
+                included: vec![],
             })
             .is_err()
     );

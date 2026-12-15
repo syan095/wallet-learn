@@ -471,6 +471,7 @@ fn a_finalized_ancestor_stays_in_the_available_balance() {
                 tx_hash: hash(1),
                 block_hash: parent.hash,
                 block_number: 1,
+                succeeded: true,
             }],
         )
         .unwrap();
@@ -497,6 +498,7 @@ fn a_finalized_deposit_on_a_dropped_block_stops_the_rewind() {
                 tx_hash: hash(2),
                 block_hash: dropped.hash,
                 block_number: 2,
+                succeeded: true,
             }],
         )
         .unwrap();
@@ -507,6 +509,200 @@ fn a_finalized_deposit_on_a_dropped_block_stops_the_rewind() {
     assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "0");
     assert_eq!(chain.ledger.deposit_count().unwrap(), 1);
     assert_eq!(chain.ledger.tip().unwrap().unwrap().hash, dropped.hash);
+}
+
+fn payout(byte: u8, succeeded: bool) -> Tx {
+    Tx {
+        hash: hash(byte),
+        from: None,
+        succeeded,
+        to: Some(address(8)),
+        value: U256::ZERO,
+        logs: Vec::new(),
+    }
+}
+
+fn waiting_count(chain: &Chain<MemoryLedger>) -> usize {
+    chain
+        .ledger
+        .withdraw_events()
+        .iter()
+        .filter(|event| event.contains("\"kind\":\"withdraw_waiting\""))
+        .count()
+}
+
+#[test]
+fn a_missing_withdraw_transaction_is_cancelled_after_the_new_chain_is_imported() {
+    let user = address(1);
+    let mut chain = chain_with(&[("0", user)]);
+    chain.ledger.set_balance("0", "eth", "5");
+    let id = chain
+        .ledger
+        .request_withdraw("0", "eth", "2", &user.to_string())
+        .unwrap();
+    let paid = payout(4, true);
+    chain.ledger.bind_withdraw_tx(id, paid.hash).unwrap();
+    let parent = block(1, 1, [0; 32], vec![]);
+    let dropped = block(2, 2, parent.hash, vec![paid]);
+    chain.import_block(&parent).unwrap();
+    chain.import_block(&dropped).unwrap();
+    let head = block(2, 20, parent.hash, vec![payout(5, true)]);
+    follow(&mut chain, head.clone(), 64, vec![]).unwrap();
+    let row = chain.ledger.withdrawals().unwrap().remove(0);
+    assert_eq!(row.status, "reorg_cancel");
+    assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "5");
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "0");
+    assert_eq!(chain.ledger.pending_withdraw("0", "eth").unwrap(), "0");
+    assert_eq!(chain.ledger.tip().unwrap().unwrap().hash, head.hash);
+}
+
+#[test]
+fn the_same_withdraw_transaction_keeps_its_reserve_on_the_new_chain() {
+    let user = address(1);
+    let mut chain = chain_with(&[("0", user)]);
+    chain.ledger.set_balance("0", "eth", "5");
+    let id = chain
+        .ledger
+        .request_withdraw("0", "eth", "2", &user.to_string())
+        .unwrap();
+    let paid = payout(4, true);
+    chain.ledger.bind_withdraw_tx(id, paid.hash).unwrap();
+    let parent = block(1, 1, [0; 32], vec![]);
+    let dropped = block(2, 2, parent.hash, vec![paid.clone()]);
+    chain.import_block(&parent).unwrap();
+    chain.import_block(&dropped).unwrap();
+    let old_id = chain.ledger.withdrawals().unwrap()[0].withdraw_id;
+    let waiting = waiting_count(&chain);
+    let head = block(2, 20, parent.hash, vec![paid]);
+    follow(&mut chain, head, 64, vec![]).unwrap();
+    let row = chain.ledger.withdrawals().unwrap().remove(0);
+    assert_eq!(row.status, "pending_withdraw");
+    assert_ne!(row.withdraw_id, old_id);
+    assert_eq!(row.block_hash, Some(hash(20)));
+    assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "3");
+    assert_eq!(chain.ledger.pending_withdraw("0", "eth").unwrap(), "2");
+    assert_eq!(waiting_count(&chain), waiting + 1);
+}
+
+#[test]
+fn a_withdraw_without_a_transaction_hash_is_left_alone_by_reorg() {
+    let user = address(1);
+    let mut chain = chain_with(&[("0", user)]);
+    chain.ledger.set_balance("0", "eth", "5");
+    chain
+        .ledger
+        .request_withdraw("0", "eth", "2", &user.to_string())
+        .unwrap();
+    let parent = block(1, 1, [0; 32], vec![]);
+    let dropped = block(2, 2, parent.hash, vec![]);
+    chain.import_block(&parent).unwrap();
+    chain.import_block(&dropped).unwrap();
+    let head = block(2, 20, parent.hash, vec![]);
+    follow(&mut chain, head, 64, vec![]).unwrap();
+    let row = chain.ledger.withdrawals().unwrap().remove(0);
+    assert_eq!(row.status, "pending_withdraw");
+    assert!(row.tx_hash.is_none());
+    assert!(row.withdraw_id.is_none());
+    assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "3");
+    assert_eq!(chain.ledger.pending_withdraw("0", "eth").unwrap(), "2");
+}
+
+#[test]
+fn a_finalized_withdraw_on_a_dropped_block_stops_the_rewind() {
+    let user = address(1);
+    let mut chain = chain_with(&[("0", user)]);
+    chain.ledger.set_balance("0", "eth", "5");
+    let id = chain
+        .ledger
+        .request_withdraw("0", "eth", "2", &user.to_string())
+        .unwrap();
+    let paid = payout(4, true);
+    chain.ledger.bind_withdraw_tx(id, paid.hash).unwrap();
+    let parent = block(1, 1, [0; 32], vec![]);
+    let dropped = block(2, 2, parent.hash, vec![paid.clone()]);
+    chain.import_block(&parent).unwrap();
+    chain.import_block(&dropped).unwrap();
+    chain
+        .ledger
+        .finalize_to(
+            &dropped.hash,
+            &[ReceiptBlock {
+                tx_hash: paid.hash,
+                block_hash: dropped.hash,
+                block_number: 2,
+                succeeded: true,
+            }],
+        )
+        .unwrap();
+    let tip = chain.ledger.tip().unwrap().unwrap().hash;
+    let head = block(2, 20, parent.hash, vec![]);
+    let err = follow(&mut chain, head, 64, vec![]).unwrap_err();
+    assert!(err.is_fatal());
+    assert_eq!(chain.ledger.tip().unwrap().unwrap().hash, tip);
+    assert_eq!(chain.ledger.withdrawals().unwrap()[0].status, "finalized");
+    assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "3");
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "0");
+    assert_eq!(chain.ledger.pending_withdraw("0", "eth").unwrap(), "0");
+}
+
+#[test]
+fn a_withdraw_cancel_that_would_make_pending_withdraw_negative_writes_nothing() {
+    let path = temp_db();
+    let user = address(1);
+    let store = Store::open(&path).unwrap();
+    store.insert_user("0", &user.to_string(), 0).unwrap();
+    store.set_balance("0", "eth", "5").unwrap();
+    let id = store
+        .request_withdraw("0", "eth", "5", &user.to_string())
+        .unwrap();
+    let paid = payout(4, true);
+    store.bind_withdraw_tx(id, paid.hash).unwrap();
+    let mut chain = Chain::new(store, 31337, address(9));
+    let parent = block(1, 1, [0; 32], vec![]);
+    let dropped = block(2, 2, parent.hash, vec![paid]);
+    chain.import_block(&parent).unwrap();
+    chain.import_block(&dropped).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE balances SET pending_withdraw = '0'", [])
+        .unwrap();
+    let tip = chain.ledger.tip().unwrap().unwrap().hash;
+    let head = block(2, 20, parent.hash, vec![]);
+    let err = follow(&mut chain, head, 64, vec![]).unwrap_err();
+    assert!(err.is_fatal());
+    assert_eq!(chain.ledger.tip().unwrap().unwrap().hash, tip);
+    assert_eq!(
+        chain.ledger.withdrawals().unwrap()[0].status,
+        "pending_withdraw"
+    );
+    assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "0");
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "0");
+    assert_eq!(chain.ledger.pending_withdraw("0", "eth").unwrap(), "0");
+    drop(chain);
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn direct_import_of_a_disconnected_block_leaves_withdrawals() {
+    let user = address(1);
+    let mut chain = chain_with(&[("0", user)]);
+    chain.ledger.set_balance("0", "eth", "5");
+    chain
+        .ledger
+        .request_withdraw("0", "eth", "2", &user.to_string())
+        .unwrap();
+    let parent = block(1, 1, [0; 32], vec![]);
+    chain.import_block(&parent).unwrap();
+    let other = block(2, 2, hash(9), vec![payout(4, true)]);
+    assert!(chain.import_block(&other).is_err());
+    assert_eq!(chain.ledger.tip().unwrap().unwrap().hash, parent.hash);
+    assert_eq!(
+        chain.ledger.withdrawals().unwrap()[0].status,
+        "pending_withdraw"
+    );
+    assert_eq!(chain.ledger.balance("0", "eth").unwrap(), "3");
+    assert_eq!(chain.ledger.pending("0", "eth").unwrap(), "0");
+    assert_eq!(chain.ledger.pending_withdraw("0", "eth").unwrap(), "2");
 }
 
 fn temp_db() -> PathBuf {

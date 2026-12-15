@@ -12,6 +12,7 @@ use crate::{
     chain::{Block, Chain, ChainError},
     ledger::{Ledger, NEGATIVE_UNWIND, ReceiptBlock},
     rpc::{self, Header, attach_receipts, parse_block, parse_header, parse_quantity},
+    withdraw::SurvivingTx,
 };
 
 #[derive(Debug)]
@@ -65,7 +66,7 @@ where
                     format!("rewind of {depth} blocks exceeds max_rewind_depth {max_rewind_depth}"),
                 ));
             }
-            return chain.unwind(&head.hash).map_err(follow_from_chain);
+            return rewind_withdraws(chain, &head.hash, &[]).map_err(follow_from_chain);
         }
     }
     if head.number > tip.number && extends_tip(chain, &tip.hash, &head, &mut fetch)? {
@@ -79,8 +80,97 @@ where
             format!("rewind of {depth} blocks exceeds max_rewind_depth {max_rewind_depth}"),
         ));
     }
-    chain.unwind(&ancestor).map_err(follow_from_chain)?;
-    import_through(chain, ancestor_number + 1, &head, &mut fetch)
+    let mut fresh = Vec::new();
+    let mut number = ancestor_number + 1;
+    while number < head.number {
+        let block = fetch(number).map_err(FollowError::Retry)?;
+        if block.number != number {
+            return Err(FollowError::Retry(format!(
+                "block {number} returned as {}",
+                block.number
+            )));
+        }
+        fresh.push(block);
+        number += 1;
+    }
+    if head.number > ancestor_number {
+        fresh.push(head.clone());
+    }
+    let surviving = surviving_txs(&fresh);
+    rewind_withdraws(chain, &ancestor, &surviving).map_err(follow_from_chain)?;
+    for block in &fresh {
+        chain.import_block(block).map_err(follow_from_chain)?;
+    }
+    Ok(())
+}
+
+/// Plan withdrawal cancels against the blocks still saved, then unwind, then apply.
+///
+/// The plan has to be made before `unwind` drops those blocks. `surviving` is
+/// the transactions on the chain that will replace them. A finalized withdrawal
+/// on a dropped block, or a cancel that would make `pending_withdraw` negative,
+/// records the error and returns [`ChainError::Negative`] without unwinding.
+fn rewind_withdraws<S: Ledger>(
+    chain: &mut Chain<S>,
+    ancestor: &[u8; 32],
+    surviving: &[SurvivingTx],
+) -> Result<(), ChainError> {
+    let dropped = dropped_hashes(&chain.ledger, ancestor)?;
+    let plan = chain
+        .ledger
+        .plan_withdraw_rewind(&dropped, surviving)
+        .map_err(|err| {
+            if fatal_ledger(&err) {
+                let _ = chain.ledger.record_error(&err);
+                ChainError::Negative
+            } else {
+                ChainError::Ledger(err)
+            }
+        })?;
+    chain.unwind(ancestor)?;
+    chain
+        .ledger
+        .apply_withdraw_rewind(&plan)
+        .map_err(ChainError::Ledger)
+}
+
+fn fatal_ledger(err: &str) -> bool {
+    err == NEGATIVE_UNWIND || err.starts_with("withdraw reserve short")
+}
+
+/// Block hashes from the saved tip back to, but not including, `ancestor`.
+fn dropped_hashes<S: Ledger>(ledger: &S, ancestor: &[u8; 32]) -> Result<Vec<[u8; 32]>, ChainError> {
+    let Some(tip) = ledger.tip().map_err(ChainError::Ledger)? else {
+        return Ok(Vec::new());
+    };
+    let mut hash = tip.hash;
+    let mut dropped = Vec::new();
+    while hash != *ancestor {
+        dropped.push(hash);
+        hash = ledger
+            .parent_hash(&hash)
+            .map_err(ChainError::Ledger)?
+            .ok_or_else(|| ChainError::Ledger("ancestor is not on the saved chain".into()))?;
+    }
+    Ok(dropped)
+}
+
+/// Transactions in the blocks that are about to be imported.
+///
+/// A withdrawn transaction is kept only when it appears here. A hash that
+/// exists only on the dropped branch is absent.
+fn surviving_txs(blocks: &[Block]) -> Vec<SurvivingTx> {
+    blocks
+        .iter()
+        .flat_map(|block| {
+            block.transactions.iter().map(|tx| SurvivingTx {
+                tx_hash: tx.hash,
+                block_hash: block.hash,
+                block_number: block.number,
+                succeeded: tx.succeeded,
+            })
+        })
+        .collect()
 }
 
 fn extends_tip<S, F>(
@@ -286,7 +376,9 @@ fn finalize_rpc<S: Ledger>(chain: &mut Chain<S>, rpc_url: &str) -> Result<(), Fo
     }
     match chain.ledger.finalize_to(&header.hash, &receipts) {
         Ok(()) => Ok(()),
-        Err(err) if err == NEGATIVE_UNWIND => Err(FollowError::Fatal(err)),
+        Err(err) if err == NEGATIVE_UNWIND || err.starts_with("withdraw reserve short") => {
+            Err(FollowError::Fatal(err))
+        }
         Err(err) => Err(FollowError::Retry(err)),
     }
 }
@@ -317,10 +409,12 @@ fn load_receipt(
             .and_then(Value::as_str)
             .ok_or("receipt has no blockNumber")?,
     )?;
+    let status = value.get("status").and_then(Value::as_str).unwrap_or("0x1");
     Ok(Some(ReceiptBlock {
         tx_hash,
         block_hash,
         block_number,
+        succeeded: status == "0x1",
     }))
 }
 

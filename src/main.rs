@@ -137,6 +137,7 @@ fn watch(config_path: &str) -> Result<(), String> {
         Arc::clone(&store),
         config.rpc_url.clone(),
         config.token_address,
+        config.vault_address,
     ) {
         error!("{err}");
     }

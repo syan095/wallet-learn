@@ -42,6 +42,7 @@ fn finalize_tip(chain: &mut Chain<MemoryLedger>, tip: &Block, blocks: &[&Block])
                 tx_hash: tx.hash,
                 block_hash: block.hash,
                 block_number: block.number,
+                succeeded: tx.succeeded,
             });
         }
     }

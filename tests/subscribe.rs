@@ -131,6 +131,8 @@ fn new_head_appends_transactions_newest_last_in_the_block() {
             parent_hash: [0; 32],
             tx_hashes: vec![],
             credits: vec![],
+            chain_id: 1,
+            included: vec![],
         })
         .unwrap();
     let mut chain = Chain::new(store, 31337, Address::ZERO);

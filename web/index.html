@@ -41,6 +41,7 @@
         </select>
         <input id="amount" inputmode="decimal" placeholder="amount">
         <button id="deposit" type="button">Deposit</button>
+        <button id="withdraw" type="button">Withdraw</button>
         <p id="deposit-error" class="error"></p>
       </div>
     </section>
@@ -51,6 +52,7 @@
         <tbody>
           <tr><th>Ledger</th><td id="ledger-eth"></td><td id="ledger-test"></td></tr>
           <tr><th>Pending</th><td id="pending-eth"></td><td id="pending-test"></td></tr>
+          <tr><th>Pending withdraw</th><td id="pending-withdraw-eth"></td><td id="pending-withdraw-test"></td></tr>
           <tr><th>Anvil</th><td id="anvil-eth"></td><td id="anvil-test"></td></tr>
         </tbody>
       </table>
@@ -83,6 +85,8 @@ let testDecimals = null;
 let selected = "";
 let anvilEthRaw = "0";
 let anvilTestRaw = "0";
+let ledgerEthRaw = "0";
+let ledgerTestRaw = "0";
 function formatUnits(raw, decimals) {
   if (raw == null) return "";
   const digits = String(raw).replace(/^0+/, "") || "0";
@@ -141,6 +145,21 @@ function eventLine(event) {
   if (event.kind === "finalized") {
     return "deposit finalized: depositId: " + event.deposit_id + ", user: " + head + ", asset: " + token + ", amount: " + showAmount(event.amount, scale);
   }
+  if (event.kind === "withdraw_requested") {
+    return head + " withdraw requested: token: " + token + ", amount: " + showAmount(event.amount, scale);
+  }
+  if (event.kind === "withdraw_waiting") {
+    return head + " withdraw waiting for finalize: withdrawId: " + event.withdraw_id + ", token: " + token + ", amount: " + showAmount(event.amount, scale);
+  }
+  if (event.kind === "withdraw_finalized") {
+    return head + " withdraw finalized: withdrawId: " + event.withdraw_id + ", token: " + token + ", amount: " + showAmount(event.amount, scale);
+  }
+  if (event.kind === "withdraw_failed") {
+    return head + " withdraw failed: token: " + token + ", amount: " + showAmount(event.amount, scale);
+  }
+  if (event.kind === "withdraw_reorg_cancel") {
+    return head + " withdraw cancelled by reorg: token: " + token + ", amount: " + showAmount(event.amount, scale);
+  }
   return head + " account credited: token: " + token + ", amount: " + showAmount(event.amount, scale);
 }
 function renderFeed(events) {
@@ -174,10 +193,14 @@ async function loadAccount() {
   testDecimals = data.test_decimals;
   anvilEthRaw = data.anvil_eth || "0";
   anvilTestRaw = data.anvil_test || "0";
+  ledgerEthRaw = data.ledger_eth || "0";
+  ledgerTestRaw = data.ledger_test || "0";
   document.getElementById("ledger-eth").textContent = showAmount(data.ledger_eth, 18);
   document.getElementById("ledger-test").textContent = showAmount(data.ledger_test, testDecimals);
   document.getElementById("pending-eth").textContent = showAmount(data.pending_eth, 18);
   document.getElementById("pending-test").textContent = showAmount(data.pending_test, testDecimals);
+  document.getElementById("pending-withdraw-eth").textContent = showAmount(data.pending_withdraw_eth, 18);
+  document.getElementById("pending-withdraw-test").textContent = showAmount(data.pending_withdraw_test, testDecimals);
   document.getElementById("anvil-eth").textContent = showAmount(data.anvil_eth, 18);
   document.getElementById("anvil-test").textContent = showAmount(data.anvil_test, testDecimals);
   const line = document.getElementById("deposit-line");
@@ -219,6 +242,30 @@ document.getElementById("deposit").onclick = async () => {
   });
   if (!response.ok) error.textContent = await response.text();
 };
+document.getElementById("withdraw").onclick = async () => {
+  const error = document.getElementById("deposit-error");
+  const token = document.getElementById("token").value;
+  const scale = token === "ETH" ? 18 : testDecimals;
+  const raw = scale == null ? null : parseUnits(document.getElementById("amount").value, scale);
+  const available = token === "ETH" ? ledgerEthRaw : ledgerTestRaw;
+  if (raw == null || raw === "0" || greaterThan(raw, available)) {
+    error.textContent = raw === "0" ? "amount must be greater than zero" : "amount is above the available balance";
+    return;
+  }
+  error.textContent = "";
+  const response = await fetch("/api/withdraw", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ address: selected, token: token, amount: raw }),
+  });
+  if (!response.ok) error.textContent = await response.text();
+};
+function greaterThan(left, right) {
+  left = String(left).replace(/^0+/, "") || "0";
+  right = String(right).replace(/^0+/, "") || "0";
+  if (left === right) return false;
+  return !lessThan(left, right);
+}
 loadAccounts().then(loadAccount);
 async function pull() {
   const response = await fetch("/api/status");

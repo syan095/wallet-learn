@@ -192,3 +192,79 @@ fn opening_again_leaves_a_new_deposit_pending() {
     drop(store);
     let _ = fs::remove_file(path);
 }
+
+#[test]
+fn a_new_ledger_has_pending_withdraw_and_an_old_one_keeps_amount() {
+    let path = temp_db();
+    let store = Store::open(&path).unwrap();
+    let columns = column_names(&path, "balances");
+    assert!(columns.contains(&"pending_withdraw".to_string()));
+    assert!(column_names(&path, "withdrawals").contains(&"status".to_string()));
+    store.set_balance("0", "eth", "1000").unwrap();
+    assert_eq!(store.pending_withdraw("0", "eth").unwrap(), "0");
+    drop(store);
+
+    let old = temp_db();
+    let conn = Connection::open(&old).unwrap();
+    conn.execute_batch(
+        "
+        CREATE TABLE balances (
+            user_id TEXT NOT NULL,
+            asset TEXT NOT NULL,
+            amount TEXT NOT NULL,
+            pending_amount TEXT NOT NULL DEFAULT '0',
+            PRIMARY KEY (user_id, asset)
+        );
+        CREATE TABLE deposits (
+            deposit_id BLOB PRIMARY KEY,
+            chain_id INTEGER NOT NULL,
+            block_hash BLOB NOT NULL,
+            tx_hash BLOB NOT NULL,
+            log_index INTEGER NOT NULL,
+            user_id TEXT NOT NULL,
+            asset TEXT NOT NULL,
+            amount TEXT NOT NULL,
+            block_number INTEGER NOT NULL,
+            status TEXT NOT NULL
+        );
+        CREATE TABLE blocks (
+            hash BLOB PRIMARY KEY,
+            number INTEGER NOT NULL,
+            parent_hash BLOB NOT NULL
+        );
+        CREATE TABLE chain_cursor (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            block_number INTEGER NOT NULL,
+            block_hash BLOB NOT NULL
+        );
+        ",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO balances (user_id, asset, amount, pending_amount) VALUES ('0', 'eth', '1000', '4')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    let store = Store::open(&old).unwrap();
+    assert_eq!(store.balance("0", "eth").unwrap(), "1000");
+    assert_eq!(store.pending("0", "eth").unwrap(), "4");
+    assert_eq!(store.pending_withdraw("0", "eth").unwrap(), "0");
+    assert!(store.withdrawals().unwrap().is_empty());
+    drop(store);
+    let reopened = Store::open(&old).unwrap();
+    assert_eq!(reopened.balance("0", "eth").unwrap(), "1000");
+    assert_eq!(reopened.pending_withdraw("0", "eth").unwrap(), "0");
+    drop(reopened);
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(old);
+}
+
+fn column_names(path: &std::path::Path, table: &str) -> Vec<String> {
+    let conn = Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .unwrap();
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+    rows.map(|row| row.unwrap()).collect()
+}

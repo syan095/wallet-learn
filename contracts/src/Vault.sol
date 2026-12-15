@@ -10,6 +10,8 @@ contract Vault {
     error TransferFailed();
     error ZeroAddress();
 
+    event Withdrawn(address indexed to, address indexed token, uint256 amount);
+
     constructor(address initialOwner) {
         if (initialOwner == address(0)) revert ZeroAddress();
         owner = initialOwner;
@@ -21,6 +23,7 @@ contract Vault {
         if (msg.sender != owner) revert NotOwner();
         (bool ok,) = to.call{value: amount}("");
         if (!ok) revert TransferFailed();
+        emit Withdrawn(to, address(0), amount);
     }
 
     function withdrawErc20(address token, address to, uint256 amount) external {
@@ -28,5 +31,6 @@ contract Vault {
         (bool ok, bytes memory data) =
             token.call(abi.encodeWithSignature("transfer(address,uint256)", to, amount));
         if (!ok || (data.length != 0 && !abi.decode(data, (bool)))) revert TransferFailed();
+        emit Withdrawn(to, token, amount);
     }
 }

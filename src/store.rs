@@ -10,7 +10,7 @@ use std::{
 use alloy_primitives::{Address, hex::encode};
 use rusqlite::{Connection, Error as SqliteError, ErrorCode, OpenFlags, Transaction, params};
 use thiserror::Error;
-use tracing::error;
+use tracing::{error, info};
 
 use crate::{
     deposit::deposit_address,
@@ -18,6 +18,7 @@ use crate::{
         BlockCommit, Credit, Ledger, NEGATIVE_UNWIND, ReceiptBlock, Tip, add_amount,
         blocks_through, sub_amount,
     },
+    withdraw::{self, SurvivingTx, WithdrawBooks, WithdrawRewind, Withdrawal},
 };
 
 #[derive(Debug, Error)]
@@ -64,6 +65,7 @@ impl Store {
         let deposits_existed = table_exists(&conn, "deposits")?;
         let status_existed = column_exists(&conn, "deposits", "status")?;
         let cursor_existed = table_exists(&conn, "finalized_cursor")?;
+        let reserved_existed = column_exists(&conn, "balances", "pending_withdraw")?;
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS balances (
@@ -71,6 +73,7 @@ impl Store {
                 asset TEXT NOT NULL,
                 amount TEXT NOT NULL,
                 pending_amount TEXT NOT NULL DEFAULT '0',
+                pending_withdraw TEXT NOT NULL DEFAULT '0',
                 PRIMARY KEY (user_id, asset)
             );
             CREATE TABLE IF NOT EXISTS users (
@@ -114,6 +117,19 @@ impl Store {
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 tx_hash BLOB NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS withdrawals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                asset TEXT NOT NULL,
+                amount TEXT NOT NULL,
+                recipient TEXT NOT NULL,
+                chain_id INTEGER,
+                block_hash BLOB,
+                block_number INTEGER,
+                tx_hash BLOB,
+                withdraw_id BLOB,
+                status TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS deposit_events (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 body TEXT NOT NULL
@@ -125,6 +141,12 @@ impl Store {
         if balances_existed && !pending_existed {
             conn.execute(
                 "ALTER TABLE balances ADD COLUMN pending_amount TEXT NOT NULL DEFAULT '0'",
+                [],
+            )?;
+        }
+        if balances_existed && !reserved_existed {
+            conn.execute(
+                "ALTER TABLE balances ADD COLUMN pending_withdraw TEXT NOT NULL DEFAULT '0'",
                 [],
             )?;
         }
@@ -237,6 +259,21 @@ impl Store {
             )",
             [],
         )?;
+        let mut books = read_books(&tx)?;
+        let included: Vec<([u8; 32], bool)> = commit
+            .included
+            .iter()
+            .map(|tx| (tx.hash, tx.succeeded))
+            .collect();
+        withdraw::note_included(
+            &mut books,
+            commit.chain_id,
+            commit.hash,
+            commit.number,
+            &included,
+        )
+        .map_err(StoreError::Deposit)?;
+        write_books(&tx, &books)?;
         tx.execute(
             "INSERT INTO chain_cursor (id, block_number, block_hash) VALUES (1, ?1, ?2)
              ON CONFLICT(id) DO UPDATE SET
@@ -761,6 +798,10 @@ impl Ledger for Store {
                 let _ = self.record_error(NEGATIVE_UNWIND);
                 Err(NEGATIVE_UNWIND.to_string())
             }
+            Err(StoreError::Deposit(message)) if message.starts_with("withdraw reserve short") => {
+                let _ = self.record_error(&message);
+                Err(NEGATIVE_UNWIND.to_string())
+            }
             Err(err) => Err(err.to_string()),
         }
     }
@@ -822,6 +863,25 @@ impl Ledger for Store {
                     txs.push(tx_hash);
                 }
             }
+            let mut withdraws = conn
+                .prepare(
+                    "SELECT tx_hash FROM withdrawals
+                     WHERE block_hash = ?1 AND status = 'pending_withdraw' AND tx_hash IS NOT NULL",
+                )
+                .map_err(|err| err.to_string())?;
+            let withdraw_rows = withdraws
+                .query_map(params![block.as_slice()], |row| row.get::<_, Vec<u8>>(0))
+                .map_err(|err| err.to_string())?;
+            for row in withdraw_rows {
+                let bytes = row.map_err(|err| err.to_string())?;
+                let tx_hash: [u8; 32] = bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| StoreError::Hash.to_string())?;
+                if !txs.contains(&tx_hash) {
+                    txs.push(tx_hash);
+                }
+            }
         }
         Ok(txs)
     }
@@ -830,6 +890,84 @@ impl Ledger for Store {
         error!("{message}");
         self.append_event(&error_body(message))
             .map_err(|err| err.to_string())
+    }
+
+    fn pending_withdraw(&self, user_id: &str, asset: &str) -> Result<String, String> {
+        read_amount(self, user_id, asset, "pending_withdraw").map_err(|err| err.to_string())
+    }
+
+    fn request_withdraw(
+        &self,
+        user_id: &str,
+        asset: &str,
+        amount: &str,
+        recipient: &str,
+    ) -> Result<i64, String> {
+        let conn = self.lock();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|err| err.to_string())?;
+        let mut books = read_books(&tx).map_err(|err| err.to_string())?;
+        let id = withdraw::request(&mut books, user_id, asset, amount, recipient)?;
+        write_books(&tx, &books).map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(id)
+    }
+
+    fn abort_withdraw(&self, id: i64) -> Result<(), String> {
+        let conn = self.lock();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|err| err.to_string())?;
+        let mut books = read_books(&tx).map_err(|err| err.to_string())?;
+        withdraw::abort_unsent(&mut books, id)?;
+        write_books(&tx, &books).map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    fn bind_withdraw_tx(&self, id: i64, tx_hash: [u8; 32]) -> Result<(), String> {
+        let conn = self.lock();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|err| err.to_string())?;
+        let mut books = read_books(&tx).map_err(|err| err.to_string())?;
+        withdraw::bind_tx(&mut books, id, tx_hash)?;
+        write_books(&tx, &books).map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    fn plan_withdraw_rewind(
+        &self,
+        dropped: &[[u8; 32]],
+        surviving: &[SurvivingTx],
+    ) -> Result<WithdrawRewind, String> {
+        let conn = self.lock();
+        let books = read_books(&conn).map_err(|err| err.to_string())?;
+        withdraw::plan_rewind(&books, dropped, surviving)
+    }
+
+    fn apply_withdraw_rewind(&self, plan: &WithdrawRewind) -> Result<(), String> {
+        let conn = self.lock();
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|err| err.to_string())?;
+        let mut books = read_books(&tx).map_err(|err| err.to_string())?;
+        withdraw::apply_rewind(&mut books, plan)?;
+        for line in &books.relay {
+            info!("{line}");
+        }
+        books.relay.clear();
+        write_books(&tx, &books).map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    fn withdrawals(&self) -> Result<Vec<Withdrawal>, String> {
+        let conn = self.lock();
+        let books = read_books(&conn).map_err(|err| err.to_string())?;
+        Ok(books.rows)
     }
 }
 
@@ -896,6 +1034,44 @@ impl Ledger for std::sync::Arc<Store> {
 
     fn record_error(&self, message: &str) -> Result<(), String> {
         Ledger::record_error(self.as_ref(), message)
+    }
+
+    fn pending_withdraw(&self, user_id: &str, asset: &str) -> Result<String, String> {
+        Ledger::pending_withdraw(self.as_ref(), user_id, asset)
+    }
+
+    fn request_withdraw(
+        &self,
+        user_id: &str,
+        asset: &str,
+        amount: &str,
+        recipient: &str,
+    ) -> Result<i64, String> {
+        Ledger::request_withdraw(self.as_ref(), user_id, asset, amount, recipient)
+    }
+
+    fn abort_withdraw(&self, id: i64) -> Result<(), String> {
+        Ledger::abort_withdraw(self.as_ref(), id)
+    }
+
+    fn bind_withdraw_tx(&self, id: i64, tx_hash: [u8; 32]) -> Result<(), String> {
+        Ledger::bind_withdraw_tx(self.as_ref(), id, tx_hash)
+    }
+
+    fn plan_withdraw_rewind(
+        &self,
+        dropped: &[[u8; 32]],
+        surviving: &[SurvivingTx],
+    ) -> Result<WithdrawRewind, String> {
+        Ledger::plan_withdraw_rewind(self.as_ref(), dropped, surviving)
+    }
+
+    fn apply_withdraw_rewind(&self, plan: &WithdrawRewind) -> Result<(), String> {
+        Ledger::apply_withdraw_rewind(self.as_ref(), plan)
+    }
+
+    fn withdrawals(&self) -> Result<Vec<Withdrawal>, String> {
+        Ledger::withdrawals(self.as_ref())
     }
 }
 
@@ -1107,6 +1283,13 @@ fn finalize_deposits(
         };
         insert_event(&tx, &finalized_event(&user, asset, amount, deposit_id))?;
     }
+    let mut books = read_books(&tx)?;
+    withdraw::settle(&mut books, &blocks, receipts).map_err(StoreError::Deposit)?;
+    for line in &books.relay {
+        info!("{line}");
+    }
+    books.relay.clear();
+    write_books(&tx, &books)?;
     let number = i64::try_from(number).map_err(|_| StoreError::BlockNumber)?;
     tx.execute(
         "INSERT INTO finalized_cursor (id, block_number, block_hash) VALUES (1, ?1, ?2)
@@ -1116,6 +1299,160 @@ fn finalize_deposits(
         params![number, hash.as_slice()],
     )?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Load available balances, reserves, and withdrawal rows into one books value.
+///
+/// `pending_amount` stays in SQLite and is not part of the books.
+fn read_books(conn: &Connection) -> Result<WithdrawBooks, StoreError> {
+    let mut books = WithdrawBooks::default();
+    let mut balances =
+        conn.prepare("SELECT user_id, asset, amount, pending_withdraw FROM balances")?;
+    let rows = balances.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (user_id, asset, amount, pending_withdraw) = row?;
+        books
+            .amount
+            .insert((user_id.clone(), asset.clone()), amount);
+        books
+            .pending_withdraw
+            .insert((user_id, asset), pending_withdraw);
+    }
+    drop(balances);
+    let mut withdrawals = conn.prepare(
+        "SELECT id, user_id, asset, amount, recipient, chain_id, block_hash, block_number, tx_hash, withdraw_id, status
+         FROM withdrawals ORDER BY id",
+    )?;
+    let rows = withdrawals.query_map([], |row| {
+        Ok(RawWithdrawal {
+            id: row.get(0)?,
+            user_id: row.get(1)?,
+            asset: row.get(2)?,
+            amount: row.get(3)?,
+            recipient: row.get(4)?,
+            chain_id: row.get(5)?,
+            block_hash: row.get(6)?,
+            block_number: row.get(7)?,
+            tx_hash: row.get(8)?,
+            withdraw_id: row.get(9)?,
+            status: row.get(10)?,
+        })
+    })?;
+    for row in rows {
+        let row = fix_hashes(row?)?;
+        books.next_id = books.next_id.max(row.id);
+        books.rows.push(row);
+    }
+    Ok(books)
+}
+
+fn fix_hashes(row: RawWithdrawal) -> Result<Withdrawal, StoreError> {
+    Ok(Withdrawal {
+        id: row.id,
+        user_id: row.user_id,
+        asset: row.asset,
+        amount: row.amount,
+        recipient: row.recipient,
+        chain_id: row.chain_id.map(|value| u64::try_from(value).unwrap_or(0)),
+        block_hash: optional_hash(row.block_hash)?,
+        block_number: row
+            .block_number
+            .map(|value| u64::try_from(value).unwrap_or(0)),
+        tx_hash: optional_hash(row.tx_hash)?,
+        withdraw_id: optional_hash(row.withdraw_id)?,
+        status: row.status,
+    })
+}
+
+struct RawWithdrawal {
+    id: i64,
+    user_id: String,
+    asset: String,
+    amount: String,
+    recipient: String,
+    chain_id: Option<i64>,
+    block_hash: Option<Vec<u8>>,
+    block_number: Option<i64>,
+    tx_hash: Option<Vec<u8>>,
+    withdraw_id: Option<Vec<u8>>,
+    status: String,
+}
+
+fn optional_hash(bytes: Option<Vec<u8>>) -> Result<Option<[u8; 32]>, StoreError> {
+    match bytes {
+        None => Ok(None),
+        Some(bytes) => bytes
+            .as_slice()
+            .try_into()
+            .map(Some)
+            .map_err(|_| StoreError::Hash),
+    }
+}
+
+/// Write balances, replace every withdrawal row, and append new user-log lines.
+///
+/// The balance update sets `amount` and `pending_withdraw` only, so a deposit's
+/// `pending_amount` on the same row is left as it was. Withdrawal ids are
+/// written explicitly; the table is replaced rather than patched.
+fn write_books(tx: &Transaction<'_>, books: &WithdrawBooks) -> Result<(), StoreError> {
+    let mut keys = books.amount.keys().cloned().collect::<Vec<_>>();
+    for key in books.pending_withdraw.keys() {
+        if !keys.contains(key) {
+            keys.push(key.clone());
+        }
+    }
+    for (user_id, asset) in keys {
+        let amount = books
+            .amount
+            .get(&(user_id.clone(), asset.clone()))
+            .cloned()
+            .unwrap_or_else(|| "0".into());
+        let pending_withdraw = books
+            .pending_withdraw
+            .get(&(user_id.clone(), asset.clone()))
+            .cloned()
+            .unwrap_or_else(|| "0".into());
+        tx.execute(
+            "INSERT INTO balances (user_id, asset, amount, pending_amount, pending_withdraw)
+             VALUES (?1, ?2, ?3, '0', ?4)
+             ON CONFLICT (user_id, asset) DO UPDATE SET
+                amount = excluded.amount,
+                pending_withdraw = excluded.pending_withdraw",
+            params![user_id, asset, amount, pending_withdraw],
+        )?;
+    }
+    tx.execute("DELETE FROM withdrawals", [])?;
+    for row in &books.rows {
+        tx.execute(
+            "INSERT INTO withdrawals (
+                id, user_id, asset, amount, recipient, chain_id, block_hash, block_number, tx_hash, withdraw_id, status
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                row.id,
+                row.user_id,
+                row.asset,
+                row.amount,
+                row.recipient,
+                row.chain_id.map(|value| i64::try_from(value).unwrap_or(0)),
+                row.block_hash.map(|hash| hash.to_vec()),
+                row.block_number.map(|value| i64::try_from(value).unwrap_or(0)),
+                row.tx_hash.map(|hash| hash.to_vec()),
+                row.withdraw_id.map(|hash| hash.to_vec()),
+                row.status,
+            ],
+        )?;
+    }
+    for body in &books.events {
+        insert_event(tx, body)?;
+    }
     Ok(())
 }
 

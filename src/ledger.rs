@@ -4,7 +4,9 @@ use std::{
 };
 
 use alloy_primitives::{Address, U256, hex::encode};
-use tracing::error;
+use tracing::{error, info};
+
+use crate::withdraw::{self, SurvivingTx, WithdrawBooks, WithdrawRewind, Withdrawal};
 
 pub struct Tip {
     pub number: u64,
@@ -24,11 +26,18 @@ pub struct Credit {
     pub payer: Option<Address>,
 }
 
+pub struct IncludedTx {
+    pub hash: [u8; 32],
+    pub succeeded: bool,
+}
+
 pub struct BlockCommit {
     pub number: u64,
     pub hash: [u8; 32],
     pub parent_hash: [u8; 32],
+    pub chain_id: u64,
     pub tx_hashes: Vec<[u8; 32]>,
+    pub included: Vec<IncludedTx>,
     pub credits: Vec<Credit>,
 }
 
@@ -38,6 +47,7 @@ pub struct ReceiptBlock {
     pub tx_hash: [u8; 32],
     pub block_hash: [u8; 32],
     pub block_number: u64,
+    pub succeeded: bool,
 }
 
 pub trait Ledger {
@@ -57,6 +67,23 @@ pub trait Ledger {
     fn deposit_state(&self, deposit_id: &[u8]) -> Result<Option<String>, String>;
     fn pending_txs_until(&self, hash: &[u8; 32]) -> Result<Vec<[u8; 32]>, String>;
     fn record_error(&self, message: &str) -> Result<(), String>;
+    fn pending_withdraw(&self, user_id: &str, asset: &str) -> Result<String, String>;
+    fn request_withdraw(
+        &self,
+        user_id: &str,
+        asset: &str,
+        amount: &str,
+        recipient: &str,
+    ) -> Result<i64, String>;
+    fn abort_withdraw(&self, id: i64) -> Result<(), String>;
+    fn bind_withdraw_tx(&self, id: i64, tx_hash: [u8; 32]) -> Result<(), String>;
+    fn plan_withdraw_rewind(
+        &self,
+        dropped: &[[u8; 32]],
+        surviving: &[SurvivingTx],
+    ) -> Result<WithdrawRewind, String>;
+    fn apply_withdraw_rewind(&self, plan: &WithdrawRewind) -> Result<(), String>;
+    fn withdrawals(&self) -> Result<Vec<Withdrawal>, String>;
 }
 
 #[derive(Clone)]
@@ -84,6 +111,7 @@ struct MemoryState {
     credit_rows: Vec<(i64, String, String)>,
     finalized: Option<Tip>,
     errors: Vec<String>,
+    withdraws: WithdrawBooks,
 }
 
 pub struct MemoryLedger {
@@ -106,6 +134,7 @@ impl MemoryLedger {
                 credit_rows: Vec::new(),
                 finalized: None,
                 errors: Vec::new(),
+                withdraws: WithdrawBooks::default(),
             }),
         }
     }
@@ -117,6 +146,22 @@ impl MemoryLedger {
 
     pub fn credit_rows(&self) -> Vec<(i64, String, String)> {
         self.lock().credit_rows.clone()
+    }
+
+    pub fn set_balance(&self, user_id: &str, asset: &str, amount: &str) {
+        self.lock()
+            .balances
+            .insert((user_id.to_string(), asset.to_string()), amount.to_string());
+    }
+
+    pub fn set_pending(&self, user_id: &str, asset: &str, amount: &str) {
+        self.lock()
+            .pending
+            .insert((user_id.to_string(), asset.to_string()), amount.to_string());
+    }
+
+    pub fn withdraw_events(&self) -> Vec<String> {
+        self.lock().withdraws.events.clone()
     }
 
     fn lock(&self) -> MutexGuard<'_, MemoryState> {
@@ -203,6 +248,18 @@ impl Ledger for MemoryLedger {
             number: commit.number,
             hash: commit.hash,
         });
+        let included: Vec<([u8; 32], bool)> = commit
+            .included
+            .iter()
+            .map(|tx| (tx.hash, tx.succeeded))
+            .collect();
+        withdraw::note_included(
+            &mut state.withdraws,
+            commit.chain_id,
+            commit.hash,
+            commit.number,
+            &included,
+        )?;
         Ok(())
     }
 
@@ -358,11 +415,20 @@ impl Ledger for MemoryLedger {
                 deposits.insert(credit.deposit_id, "finalized".to_string());
             }
         }
+        let mut books = state.withdraws.clone();
+        books.amount = balances.clone();
+        withdraw::settle(&mut books, &blocks, receipts)?;
+        for line in &books.relay {
+            info!("{line}");
+        }
+        books.relay.clear();
+        balances = books.amount.clone();
         state.pending = pending;
         state.balances = balances;
         state.credits_by_block = credits_by_block;
         state.deposits = deposits;
         state.errors.extend(errors);
+        state.withdraws = books;
         state.finalized = Some(Tip {
             number,
             hash: *hash,
@@ -390,8 +456,8 @@ impl Ledger for MemoryLedger {
         };
         let state = self.lock();
         let mut txs = Vec::new();
-        for block in blocks {
-            let Some(credits) = state.credits_by_block.get(&block) else {
+        for block in &blocks {
+            let Some(credits) = state.credits_by_block.get(block) else {
                 continue;
             };
             for credit in credits {
@@ -400,13 +466,88 @@ impl Ledger for MemoryLedger {
                 }
             }
         }
+        for row in &state.withdraws.rows {
+            if row.status == "pending_withdraw"
+                && row.block_hash.is_some_and(|hash| blocks.contains(&hash))
+                && let Some(tx_hash) = row.tx_hash
+                && !txs.contains(&tx_hash)
+            {
+                txs.push(tx_hash);
+            }
+        }
         Ok(txs)
     }
 
     fn record_error(&self, message: &str) -> Result<(), String> {
         error!("{message}");
-        self.lock().errors.push(message.to_string());
+        let mut state = self.lock();
+        state.errors.push(message.to_string());
+        state
+            .withdraws
+            .events
+            .push(format!(r#"{{"kind":"error","message":"{message}"}}"#));
         Ok(())
+    }
+
+    fn pending_withdraw(&self, user_id: &str, asset: &str) -> Result<String, String> {
+        Ok(self
+            .lock()
+            .withdraws
+            .pending_withdraw
+            .get(&(user_id.to_string(), asset.to_string()))
+            .cloned()
+            .unwrap_or_else(|| "0".to_string()))
+    }
+
+    fn request_withdraw(
+        &self,
+        user_id: &str,
+        asset: &str,
+        amount: &str,
+        recipient: &str,
+    ) -> Result<i64, String> {
+        let mut state = self.lock();
+        state.withdraws.amount = state.balances.clone();
+        let id = withdraw::request(&mut state.withdraws, user_id, asset, amount, recipient)?;
+        state.balances = state.withdraws.amount.clone();
+        Ok(id)
+    }
+
+    fn abort_withdraw(&self, id: i64) -> Result<(), String> {
+        let mut state = self.lock();
+        state.withdraws.amount = state.balances.clone();
+        withdraw::abort_unsent(&mut state.withdraws, id)?;
+        state.balances = state.withdraws.amount.clone();
+        Ok(())
+    }
+
+    fn bind_withdraw_tx(&self, id: i64, tx_hash: [u8; 32]) -> Result<(), String> {
+        let mut state = self.lock();
+        withdraw::bind_tx(&mut state.withdraws, id, tx_hash)
+    }
+
+    fn plan_withdraw_rewind(
+        &self,
+        dropped: &[[u8; 32]],
+        surviving: &[SurvivingTx],
+    ) -> Result<WithdrawRewind, String> {
+        withdraw::plan_rewind(&self.lock().withdraws, dropped, surviving)
+    }
+
+    fn apply_withdraw_rewind(&self, plan: &WithdrawRewind) -> Result<(), String> {
+        let mut state = self.lock();
+        state.withdraws.amount = state.balances.clone();
+        withdraw::apply_rewind(&mut state.withdraws, plan)?;
+        for line in &state.withdraws.relay {
+            info!("{line}");
+        }
+        state.withdraws.relay.clear();
+        state.balances = state.withdraws.amount.clone();
+        Ok(())
+    }
+
+    fn withdrawals(&self) -> Result<Vec<Withdrawal>, String> {
+        Ok(self.lock().withdraws.rows.clone())
     }
 }
 

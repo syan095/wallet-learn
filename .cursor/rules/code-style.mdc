@@ -1,5 +1,5 @@
 ---
-description: 代码以简洁为主；少写无谓测试和 wrapper；use 放顶部并塌缩导入
+description: 代码以简洁为主；少写无谓测试和 wrapper；use 放顶部并塌缩导入；避免 magic number
 alwaysApply: true
 ---
 
@@ -38,4 +38,18 @@ use std::path::{Path, PathBuf};
 use crate::store::{Ledger, Row};
 
 fn open(path: &Path) -> Ledger { /* ... */ }
+```
+
+## 常量
+
+避免 magic number。有含义的数字先在文件顶部（`use` 之后）用 `const` 声明，再在下面使用。
+
+`0` 和 `1` 本身就是含义（空、下标、加一）时可以直接写。
+
+```rust
+const CONFIRMATIONS: u64 = 12;
+
+fn is_final(depth: u64) -> bool {
+    depth >= CONFIRMATIONS
+}
 ```

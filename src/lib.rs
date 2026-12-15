@@ -9,3 +9,5 @@ pub mod signer;
 pub mod status;
 pub mod store;
 pub mod wallet_api;
+pub mod withdraw;
+pub mod withdraw_id;

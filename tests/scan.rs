@@ -65,6 +65,8 @@ fn commit(store: &Store, number: u64, hash: [u8; 32], txs: &[[u8; 32]]) {
             parent_hash: [0; 32],
             tx_hashes: txs.to_vec(),
             credits: vec![],
+            chain_id: 1,
+            included: vec![],
         })
         .unwrap();
 }
@@ -220,6 +222,7 @@ fn finality_waits_until_the_finalized_block_is_imported() {
                 tx_hash: hash(10),
                 block_hash: first.hash,
                 block_number: 1,
+                succeeded: true,
             }],
         )
         .unwrap();
